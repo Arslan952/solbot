@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write        # only used when the repository variable STATE_BRANCH_SYNC = 1 (see DEPLOY.md)
 
 concurrency:
   group: btc-market-bot
@@ -34,22 +34,32 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Restore bot state
+      - name: Restore bot state (cache)
         uses: actions/cache/restore@v4
         with:
           path: |
             btc_market_state.json
+            btc_market_state.json.bak
             btc_trade_log.csv
             btc_signal_log.jsonl
           key: btc-state-${{ github.run_id }}
           restore-keys: |
             btc-state-
 
+      # Optional but recommended for PRIVATE repos: the state is also saved to a git branch every
+      # 10 minutes, so a crashed runner loses at most 10 minutes instead of the whole session.
+      - name: Restore bot state (data branch)
+        if: vars.STATE_BRANCH_SYNC == '1'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/sync_state.sh restore
+
       - name: Run BTC Market Bot
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
           RUN_SECONDS: "20700"
           REPORT_MODE: "short"
           CHART_WITH_REPORT: "0"
@@ -58,19 +68,31 @@ jobs:
           SIGNAL_CONFIRM: "3"
           WEEKEND_MODE: "1"
           DAILY_LOSS_LIMIT: "3"
+          WEEKLY_LOSS_LIMIT: "6"
           MAX_TRADES_PER_DAY: "4"
           PUMP_1H_PCT: "6"
           SCAN_ENABLED: "1"
           SCAN_MIN_SCORE: "60"
         run: |
+          trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+          if [ "${{ vars.STATE_BRANCH_SYNC }}" = "1" ]; then
+            bash scripts/sync_state.sh loop &
+          fi
           python bot.py
 
-      - name: Save bot state
+      - name: Final state push (data branch)
+        if: always() && vars.STATE_BRANCH_SYNC == '1'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/sync_state.sh once || true
+
+      - name: Save bot state (cache)
         if: always()
         uses: actions/cache/save@v4
         with:
           path: |
             btc_market_state.json
+            btc_market_state.json.bak
             btc_trade_log.csv
             btc_signal_log.jsonl
           key: btc-state-${{ github.run_id }}
