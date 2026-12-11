@@ -1,8 +1,37 @@
-# BTC Market Intelligence Bot (v3.5)
+# BTC Market Intelligence Bot (v3.8)
 
 A Telegram bot that watches Bitcoin and the wider crypto market, explains what is happening in plain
 English, finds coins with technical + news setups, and sends LONG / SHORT / WAIT setups with a public track record.
 **It never places orders. Information only. Nobody can reliably predict pumps - it shows evidence and keeps score.**
+
+## New in v3.8 - a cleaner, calmer chat
+- **⚙️ Settings screen (`/settings`):** timezone, language, alert style, quiet hours, morning brief, digest, risk and
+  pause/resume in ONE message. Every tap changes the setting and redraws the same message - nothing new is posted.
+  The first-run setup (`/start`) uses the same screen.
+- **Short analysis first:** `/analyze SOL 1h` now posts the chart plus an 8-line quick read (bias, trend, nearest levels,
+  bull/bear triggers). Tap **📖 Full read** to expand the same message, **📉 Quick read** to shrink it again.
+- **Live progress:** `/scan` shows a progress bar that updates in place and disappears when the result arrives.
+  The "Analysing..." placeholder is also removed once the answer is ready.
+- **Friendly errors:** failed analyses/scans say what to check and offer a **🔄 Try again** button.
+
+## New in v3.7 - reliability, honesty and buttons
+- **Button menu:** permanent buttons at the bottom of the chat (Report, Brief, Scan, Analyze coin, Dump risk, Movers,
+  My trade, Scoreboard, Plan, Health, Stats, Help). Tap *Analyze coin* and pick a coin - no typing. `/menu` shows it again.
+- **Alerts fixed:** price alerts now look at candle highs/lows, so a quick wick through your level is no longer missed;
+  candle-close alerts work for **any coin** (`/alert close SOL 1h above 200`) and check every candle that closed since the last check.
+- **Honest scoreboard:** each pick gets a stop of about 1/3 of that coin's own 24h range (2-8%) and a target 1.67x the stop
+  (not a flat -3%/+5% for every coin), fees/slippage are charged, finished picks are re-checked against real 5-minute candle
+  highs/lows, and `/scanstats` tells you whether higher scores really do better (needs 20+ finished picks).
+- **Built-in event calendar:** FOMC, CPI, PPI, PCE and the jobs report are built in (verified against the Fed/BLS/BEA sites), so
+  the no-trade window still works when the free calendar feed is down. Update the lists in `bot.py` once a year.
+- **Safer:** the bot token is hidden in logs, long messages can no longer be dropped, the state file has an automatic backup
+  (a corrupt file no longer wipes your track record), Claude calls retry, validate the answer and have a daily limit,
+  a weekly loss limit (`WEEKLY_LOSS_LIMIT`, default 6R) was added, and the crash counter resets after a stable hour.
+- **Commands answer during a scan** instead of waiting ~1 minute.
+- **Backtest any coin:** `python bot.py --backtest 180 SOL`.
+- **Dump list** says which coins have futures (can be shorted) and which are spot-only.
+- **Optional state branch (GitHub):** set repository variable `STATE_BRANCH_SYNC=1` to also save state to a git branch every
+  10 minutes (see `DEPLOY.md`).
 
 ## New in v3.5 - Morning Brief
 Every morning at your local time (default 07:30, set your timezone with `/tz`) the bot posts and **pins** one message:
@@ -29,8 +58,8 @@ Every morning at your local time (default 07:30, set your timezone with `/tz`) t
   The best idea is **pinned with its chart**, with "why technically", "why news-wise", confirm/invalid levels and
   risk flags. It is unpinned automatically when invalidated, replaced by a stronger setup, or after 24h.
   An "overheated - pullback risk" list shows coins likely to dump.
-- **Scoreboard (`/scanstats`):** every pick is paper-traded (+5% target / -3% stop / 24h) and compared with BTC, so
-  you can see whether the scanner has any edge. Judge it after 100+ picks.
+- **Scoreboard (`/scanstats`):** every pick is paper-traded (stop and target scaled to the coin's own volatility, 24h, after
+  fees) and compared with BTC, so you can see whether the scanner has any edge. Judge it after 100+ picks.
 - **Listing monitor**, **"approaching resistance/support"** alerts (BTC + watchlist) and **`/digest on 3`** to bundle
   routine alerts into one message.
 - Always-on server option: see `DEPLOY.md` (Docker / systemd).
@@ -52,16 +81,19 @@ Every morning at your local time (default 07:30, set your timezone with `/tz`) t
 4. In Telegram send `/start` and tap your timezone, risk, language and alert style.
 
 ## Commands
-`/scan /analyze /scanstats /report /why /coin /movers /weekend /plan /watch /unwatch /alert /digest`
-`/trade /stats /chart /glossary /account /risk /pause /resume /tz /quiet /mode /lang /status /health /export /weekly /start /help`
+`/menu /settings /scan /analyze /scanstats /report /brief /dump /morning /why /coin /movers /weekend /plan /watch /unwatch /alert /digest`
+`/coins /card /cards /cardstats /follow` (coin cards: BUY / SELL / WAIT with entry, stop, targets)
+`/trade /stats /chart /details /glossary /account /risk /pause /resume /tz /quiet /mode /lang /status /health /export /weekly /start /help`
 
 ## Backtest & tests
-`python bot.py --backtest 180` or Actions → Backtest. `pip install -r requirements-dev.txt && pytest -q`.
+`python bot.py --backtest 180` (or `--backtest 180 SOL`) or Actions → Backtest (choose days and coin).
+`pip install -r requirements-dev.txt && pytest -q` - the tests never use the real internet.
+The backtest covers the technical rules only; live signals also use news/futures data and wait for several confirmations.
 
 ## Honest limits
 - The scanner finds *conditions that often precede* bigger moves. Most hours it finds nothing clean, and many picks fail -
   that is what the scoreboard is for. Small coins can be manipulated: use small size and a stop.
 - News is read from headlines (Google News) - it can lag, be rumor-based, or miss a story. The bot says "no catalyst found" instead of inventing one.
 - The scanner uses ~100 API calls per run; free sources can rate-limit or be blocked from GitHub's US servers (`/health`).
-- On GitHub Actions the scan runs only while a session is active and commands wait during a scan (~1 min); a server is smoother.
+- On GitHub Actions the scan runs only while a session is active; a server is smoother. Commands are answered during a scan.
 - Pinning works in a private chat; in a group the bot must be admin. Spot ETF flows and whale/social data are not included (no free reliable API).
