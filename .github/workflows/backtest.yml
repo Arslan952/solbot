@@ -7,6 +7,10 @@ on:
         description: "Days of 15m history to test"
         default: "180"
         required: false
+      coin:
+        description: "Coin to test (BTC, SOL, ETH ...)"
+        default: "BTC"
+        required: false
 
 permissions:
   contents: read
@@ -27,11 +31,12 @@ jobs:
       - name: Run backtest
         env:
           DAYS: ${{ inputs.days }}
-        run: python bot.py --backtest "$DAYS" | tee backtest_report.txt
+          COIN: ${{ inputs.coin }}
+        run: python bot.py --backtest "$DAYS" "$COIN" | tee backtest_report.txt
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
           name: backtest-results
           path: |
             backtest_report.txt
-            backtest_trades.csv
+            backtest_trades*.csv
