@@ -39,6 +39,17 @@ WantedBy=multi-user.target
 ```
 Then: `sudo systemctl enable --now btc-bot` and `journalctl -u btc-bot -f`.
 
+## GitHub Actions: keep the state safe (optional, recommended for PRIVATE repos)
+By default the state (trades, track record, scoreboard) is saved to the Actions cache only when a session ends. If GitHub kills
+a runner mid-session, up to ~6 hours of history can be lost. To also save it to a git branch every 10 minutes:
+1. Make the repository **private** (the branch contains your trade history - in a public repo it would be public).
+2. Settings → Secrets and variables → Actions → **Variables** → New repository variable: `STATE_BRANCH_SYNC` = `1`.
+3. Done. The workflow restores from branch `bot-data` at start and keeps it to a single commit (the repo does not grow).
+
+## Docker notes
+The image runs as a normal user, has a healthcheck (state file must be updated within 15 minutes) and includes `tzdata`.
+Check with `docker compose ps` - it shows `healthy` when the bot is running.
+
 ## Important
 - Turn the GitHub schedule OFF (disable the "BTC Market Bot" workflow) or two copies will fight over the
   same Telegram token (getUpdates conflict).
