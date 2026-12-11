@@ -292,7 +292,7 @@ def test_scoreboard_paper_trading():
     assert by["SOL"]["first"] == "target" and by["DOGE"]["first"] == "stop" and by["AVAX"]["first"] == "timeout"
     assert by["SOL"]["status"] == "done" and set(by["SOL"]["res"]) == {"1h", "4h", "24h"} and by["PEPE"]["status"] == "open"
     txt = bot.scan_stats_text(st)
-    assert "Hit +5% before -3%: 1/3" in txt and "too few" in txt and "Open picks" in txt and "PEPE" in txt
+    assert "Target hit first: 1/3" in txt and "too few" in txt and "Open picks" in txt and "PEPE" in txt
 
 
 # ---------- digest / notify ----------
