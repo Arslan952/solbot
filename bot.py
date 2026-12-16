@@ -21,9 +21,14 @@ import numpy as np
 import pandas as pd
 import requests
 
+try:
+    import smc                      # shared analysis engine (structure, liquidity, order flow, perps, risk maths)
+except ImportError:                 # keep the bot alive; the /structure, /smc ... commands will say what is missing
+    smc = None
+
 
 # ============================================================
-# BTC MARKET INTELLIGENCE TELEGRAM BOT  (v3.8)
+# BTC MARKET INTELLIGENCE TELEGRAM BOT  (v3.9)
 # ------------------------------------------------------------
 #  1. Signal tracking: every LONG/SHORT is logged and followed
 #     until it hits stop / TP1 / TP2; win-rate + R stats
@@ -2572,17 +2577,223 @@ EXPLAIN_CACHE = {}
 MAJOR_PUMP_PCT = {"BTC": 2.0, "ETH": 3.0, "BNB": 3.0, "XRP": 4.0}
 
 
+# ============================================================
+# PRO DATA: structure / liquidity / smart-money / order flow / perps / multi-timeframe / risk tools
+# (the maths lives in smc.py - here we only fetch data and send the text)
+# ============================================================
+
+PRO_CACHE = {}
+PRO_MODULES = [("structure", "📐 Structure"), ("liquidity", "💧 Liquidity"), ("smc", "🧱 SMC"),
+               ("flow", "🌊 Flow"), ("perp", "📈 Perp"), ("mtf", "🧭 MTF"), ("pro", "🧠 Sheet")]
+PRO_TFS = ["15m", "1h", "4h", "1d"]
+MTF_SET = ["15m", "1h", "4h", "1d"]
+
+
+def pro_args(args, default_tf="1h"):
+    coin, tf = focus_base(), default_tf
+    for a in args:
+        if a.lower() in TA_TFS:
+            tf = a.lower()
+        else:
+            c = NAME_TO_SYM.get(a.lower()) or a.upper().lstrip("$")
+            if re.fullmatch(r"[A-Z0-9]{2,12}", c):
+                coin = c
+    return coin, tf
+
+
+def get_klines_taker(interval, limit, symbol):
+    """Candles AND real taker-buy volume (Binance). Falls back to plain candles (delta is then estimated)."""
+    for base in BINANCE_SPOT_HOSTS:
+        data = http_json(base + "/api/v3/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+        if isinstance(data, list) and data and len(data[0]) > 9:
+            df = pd.DataFrame([r[:6] for r in data], columns=KLINE_COLS).astype(float)
+            return df, [float(r[9]) for r in data]
+    return get_klines(interval, limit, symbol), None
+
+
+def pro_candles(coin, tf, limit=300, ttl=60):
+    key = (coin, tf)
+    hit = PRO_CACHE.get(key)
+    if hit and time.time() - hit["ts"] < ttl:
+        return hit["df"], hit["taker"]
+    df, taker = get_klines_taker(tf, limit, coin + "USDT")
+    if df is None or len(df) < 45:
+        return None, None
+    closed = df.iloc[:-1].reset_index(drop=True)                      # drop the still-forming candle
+    tk = taker[:-1] if taker and len(taker) == len(df) else None
+    PRO_CACHE[key] = {"ts": time.time(), "df": closed, "taker": tk}
+    if len(PRO_CACHE) > 60:
+        for k in sorted(PRO_CACHE, key=lambda k: PRO_CACHE[k]["ts"])[:15]:
+            PRO_CACHE.pop(k, None)
+    return closed, tk
+
+
+def get_order_book(coin):
+    for base in BINANCE_SPOT_HOSTS:
+        d = http_json(base + "/api/v3/depth", {"symbol": coin + "USDT", "limit": 500})
+        if isinstance(d, dict) and d.get("bids") and d.get("asks"):
+            return {"bids": [[float(p), float(q)] for p, q, *_ in d["bids"]],
+                    "asks": [[float(p), float(q)] for p, q, *_ in d["asks"]]}
+    d = http_json(OKX + "/api/v5/market/books", {"instId": f"{coin}-USDT", "sz": 400})
+    rows = (d or {}).get("data") or []
+    if rows and rows[0].get("bids"):
+        return {"bids": [[float(x[0]), float(x[1])] for x in rows[0]["bids"]],
+                "asks": [[float(x[0]), float(x[1])] for x in rows[0]["asks"]]}
+    return None
+
+
+def get_perp_bundle(coin):
+    """Funding, long/short account ratio and 24h open-interest history (OKX, works from GitHub runners)."""
+    out = {"funding": None, "ls": None, "oi": [], "price": []}
+    d = http_json(OKX + "/api/v5/public/funding-rate", {"instId": f"{coin}-USDT-SWAP"})
+    rows = (d or {}).get("data") or []
+    if rows:
+        out["funding"] = safe_float(rows[0].get("fundingRate"))
+    d = http_json(OKX + "/api/v5/rubik/stat/contracts/long-short-account-ratio", {"ccy": coin, "period": "1H"})
+    rows = (d or {}).get("data") or []
+    if rows and len(rows[0]) > 1:
+        out["ls"] = safe_float(rows[0][1])
+    d = http_json(OKX + "/api/v5/rubik/stat/contracts/open-interest-volume", {"ccy": coin, "period": "1H"})
+    rows = [r for r in ((d or {}).get("data") or []) if len(r) > 1][:25][::-1]       # newest-first -> chronological
+    ts = [safe_float(r[0]) for r in rows]
+    oi = [safe_float(r[1]) for r in rows]
+    if len(oi) >= 3 and all(x is not None for x in oi) and all(x is not None for x in ts):
+        df, _ = pro_candles(coin, "1h", 60)
+        if df is not None and len(df):
+            times = df["time"].astype(float).values
+            idx = [min(max(int(np.searchsorted(times, t, side="right")) - 1, 0), len(df) - 1) for t in ts]
+            out["oi"], out["price"] = oi, [float(df["close"].iloc[i]) for i in idx]
+    return out
+
+
+def perp_summary_line(coin):
+    b = get_perp_bundle(coin)
+    parts = []
+    if b["funding"] is not None:
+        parts.append(f"funding {b['funding'] * 100:+.4f}%")
+    if len(b["oi"]) >= 2:
+        parts.append(f"OI {smc.pct_chg(b['oi'][-1], b['oi'][0]):+.1f}% / 24h")
+    if b["ls"] is not None:
+        parts.append(f"L/S {b['ls']:.2f}")
+    return " | ".join(parts) if parts else None
+
+
+def build_pro_report(module, coin, tf):
+    if module == "perp":
+        b = get_perp_bundle(coin)
+        if not b["price"] or not b["oi"]:
+            d, _ = pro_candles(coin, "1h", 60)
+            ph = [float(x) for x in d["close"].iloc[-25:]] if d is not None else []
+        else:
+            ph = b["price"]
+        if not ph and b["funding"] is None:
+            return None
+        return smc.report_perp(coin, ph, b["oi"], b["funding"], b["ls"])
+    if module == "mtf":
+        dfs = {t: pro_candles(coin, t)[0] for t in MTF_SET}
+        dfs = {t: d for t, d in dfs.items() if d is not None}
+        return smc.report_mtf(coin, dfs, main_tf=tf if tf in dfs else "1h") if dfs else None
+    df, taker = pro_candles(coin, tf)
+    if df is None:
+        return None
+    if module == "structure":
+        return smc.report_structure(coin, tf, df)
+    if module == "liquidity":
+        return smc.report_liquidity(coin, tf, df)
+    if module == "smc":
+        return smc.report_smc(coin, tf, df)
+    if module == "flow":
+        return smc.report_flow(coin, tf, df, taker_buy=taker, book=get_order_book(coin))
+    dfs = {t: pro_candles(coin, t)[0] for t in ("1h", "4h", "1d")}
+    return smc.report_pro(coin, tf, df, dfs={t: d for t, d in dfs.items() if d is not None},
+                          perp=perp_summary_line(coin), taker_buy=taker)
+
+
+def pro_nav(module, coin, tf):
+    rows = [[{"text": ("✅ " if m == module else "") + label, "callback_data": f"pro:{m}:{coin}:{tf}"}
+             for m, label in PRO_MODULES[i:i + 3]] for i in range(0, len(PRO_MODULES), 3)]
+    if module not in ("perp", "mtf"):
+        rows.append([{"text": ("✅ " if t == tf else "") + t, "callback_data": f"pro:{module}:{coin}:{t}"} for t in PRO_TFS])
+    return {"inline_keyboard": rows}
+
+
+def cmd_pro(state, module, args):
+    if smc is None:
+        send("⚠️ The analysis engine file smc.py is missing. Upload smc.py next to bot.py in your repository.")
+        return
+    coin, tf = pro_args(args)
+    wait = tg_send(f"🧠 Loading {coin} {tf} data...", None, False, "low")
+    try:
+        text = build_pro_report(module, coin, tf)
+    except Exception:
+        traceback.print_exc()
+        text = None
+    if wait:
+        delete_message(wait)
+    if not text:
+        tg_send_html(f"😕 Couldn't load {esc(coin)} data right now. Check the ticker (USDT pair on Binance/OKX) or try again.",
+                     retry_markup(f"pro:{module}:{coin}:{tf}"), level="normal")
+        return
+    tg_send(text, pro_nav(module, coin, tf), False, "normal")
+
+
+def handle_pro_callback(state, cq):
+    """Module / timeframe buttons: the SAME message is edited in place."""
+    parts = str(cq.get("data", "")).split(":")
+    if smc is None or len(parts) != 4 or parts[1] not in dict(PRO_MODULES) or parts[3] not in TA_TFS \
+            or not re.fullmatch(r"[A-Z0-9]{2,12}", parts[2]):
+        return
+    _, module, coin, tf = parts
+    mid = (cq.get("message") or {}).get("message_id")
+    try:
+        text = build_pro_report(module, coin, tf)
+    except Exception:
+        traceback.print_exc()
+        text = None
+    if not text:
+        tg_send_html(f"😕 Couldn't load {esc(coin)} {tf} right now.", retry_markup(f"pro:{module}:{coin}:{tf}"), level="low")
+        return
+    tg_edit(mid, text, pro_nav(module, coin, tf), html=False)
+
+
+def closed_trade_results(state):
+    return [t["result_r"] for t in state.get("trades", []) if t.get("status") == "CLOSED" and t.get("result_r") is not None]
+
+
+def cmd_risk_tool(state, cmd, args):
+    if smc is None:
+        send("⚠️ The analysis engine file smc.py is missing. Upload smc.py next to bot.py in your repository.")
+        return
+    text = smc.risk_command(cmd, args, account=state.get("account", ACCOUNT_DEFAULT),
+                            risk_pct=state.get("risk_pct", RISK_PCT_DEFAULT), history_r=closed_trade_results(state))
+    if text:
+        tg_send(text, None, False, "normal")
+
+
+PRO_MENU_TEXT = ("🧠 PRO DATA - tap a module (default coin: {coin}).\n"
+                 "For another coin type e.g. /structure SOL 4h, /flow ETH, /perp BTC.")
+RISK_MENU_TEXT = ("🧮 RISK TOOLS (type the command with your numbers)\n"
+                  "/size 65000 63500 1 5x - position size from entry, stop, risk %, leverage\n"
+                  "/rr 65000 63500 69000 - risk:reward and break-even win rate\n"
+                  "/expectancy 45 2 - or just /expectancy to use your own closed trades\n"
+                  "/drawdown - your max drawdown + recovery table\n"
+                  "/ruin 45 2 1 - chance of a 50% drawdown (win %, R:R, risk %)\n"
+                  "/leverage 65000 10 long 2 - liquidation price and safest leverage")
+
+
 MENU_ROWS = [
     ["📊 Report", "☀️ Brief", "🎯 Scan"],
     ["🔎 Analyze coin", "📉 Dump risk", "🔥 Movers"],
     ["🧾 My trade", "🏁 Scoreboard", "📅 Plan"],
     ["🩺 Health", "📖 Stats"],
+    ["🧠 Pro data", "🧮 Risk tools"],
     ["⚙️ Settings", "❓ Help"],
 ]
 MENU_ACTIONS = {"report": "/report", "brief": "/brief", "scan": "/scan", "dump risk": "/dump",
                 "movers": "/movers", "my trade": "/trade", "scoreboard": "/scanstats",
                 "plan": "/plan", "health": "/health", "stats": "/stats", "help": "/help",
-                "menu": "/menu", "settings": "/settings", "analyze coin": "pick:analyze"}
+                "menu": "/menu", "settings": "/settings", "analyze coin": "pick:analyze",
+                "pro data": "pick:pro", "risk tools": "pick:risk"}
 
 
 def menu_markup():
@@ -2604,6 +2815,19 @@ def coin_picker(state):
 
 BOT_COMMANDS = [
     ("menu", "Show the button menu"),
+    ("structure", "Market structure HH/HL/LH/LL, BOS vs CHoCH"),
+    ("liquidity", "Buy/sell-side liquidity, sweeps, stop hunts"),
+    ("smc", "Order blocks, FVG, premium/discount, OTE"),
+    ("flow", "CVD, volume profile/POC, order book"),
+    ("perp", "Funding, open interest, long/short, liquidations"),
+    ("mtf", "Multi-timeframe, regime, Fibonacci, VWAP, ATR"),
+    ("pro", "One-screen data sheet for a coin"),
+    ("size", "Position size calculator"),
+    ("rr", "Risk:reward calculator"),
+    ("expectancy", "Trading expectancy"),
+    ("drawdown", "Max drawdown + recovery table"),
+    ("ruin", "Risk of ruin simulation"),
+    ("leverage", "Liquidation price calculator"),
     ("settings", "Change settings with buttons"),
     ("brief", "Morning brief: coins to go up / dump"), ("dump", "Coins at risk of dumping"),
     ("morning", "Morning brief time /morning 07:30"), ("report", "Market card now"), ("scan", "Coins that may break out (technical + news)"),
@@ -4072,7 +4296,11 @@ def handle_text(state, text):
     key = re.sub(r"[^A-Za-z ]", "", t).strip().lower()           # button labels, emoji-proof
     if key in MENU_ACTIONS and len(t) <= 24:
         action = MENU_ACTIONS[key]
-        if action == "pick:analyze":
+        if action == "pick:pro":
+            tg_send(PRO_MENU_TEXT.format(coin=focus_base()), pro_nav("pro", focus_base(), "1h"), False, "low")
+        elif action == "pick:risk":
+            tg_send(RISK_MENU_TEXT, None, False, "low")
+        elif action == "pick:analyze":
             send("🔎 Which coin? Tap one - or just type any ticker (e.g. SOL).", coin_picker(state))
         else:
             handle_command(state, action, [])
@@ -7573,6 +7801,13 @@ HELP_TEXT = (
     "🤖 WHAT I CAN DO\n\n"
     "👇 Easiest: tap the BUTTONS at the bottom of the chat (send /menu if you cannot see them).\n"
     "⚙️ /settings - timezone, language, alerts, quiet hours, morning brief, digest, risk - all with buttons.\n\n"
+    "🧠 PRO DATA (any coin, any timeframe - e.g. /structure SOL 4h):\n"
+    "/structure - HH/HL/LH/LL, BOS vs CHoCH\n/liquidity - buy/sell-side liquidity, sweeps vs breakouts, stop hunts, inducement\n"
+    "/smc - order blocks, fair value gaps, premium/discount, OTE, confluence\n"
+    "/flow - CVD, volume profile + POC, absorption/exhaustion, order book, market vs limit cost\n"
+    "/perp - funding, open interest, long/short ratio, liquidation cascades, combined read\n"
+    "/mtf - multi-timeframe, regime, Fibonacci, anchored VWAP, ATR\n/pro - one-screen sheet of all of it\n"
+    "🧮 RISK TOOLS: /size /rr /expectancy /drawdown /ruin /leverage (type a command for an example)\n\n"
     "ASK ME (just type):\n"
     "• which coin may break out?\n• analyze SOL on 15m\n• why did DOGE pump today?\n"
     "• weekend outlook\n• top movers\n\n"
@@ -7651,6 +7886,10 @@ def handle_command(state, cmd, args):
         send("👇 Use the buttons at the bottom of the chat. (Send /menu if you cannot see them.)", menu_markup())
     elif cmd == "/settings":
         send_settings(state)
+    elif cmd in ("/structure", "/liquidity", "/smc", "/flow", "/perp", "/mtf", "/pro"):
+        cmd_pro(state, cmd[1:], args)
+    elif cmd in ("/size", "/rr", "/expectancy", "/drawdown", "/ruin", "/leverage"):
+        cmd_risk_tool(state, cmd[1:], args)
     elif cmd == "/menu":
         send("👇 Menu buttons are at the bottom of the chat. Tap 🔎 Analyze coin to pick a coin.", menu_markup())
     elif cmd == "/help":
@@ -7792,6 +8031,8 @@ def handle_update(state, u):
             handle_trade_callback(state, cq)
         elif data.startswith("st:"):
             handle_settings_callback(state, cq)
+        elif data.startswith("pro:"):
+            handle_pro_callback(state, cq)
         elif data.startswith("anx:"):
             handle_analysis_toggle(state, cq)
         elif data.startswith("set:"):
@@ -8038,7 +8279,7 @@ def send_startup(restart=False):
         send("🔄 Bot restarted after an error and is running again. Open trades are restored.", menu_markup())
         return
     send(
-        f"₿ {focus_base()} MARKET BOT v3.8 STARTED\n"
+        f"₿ {focus_base()} MARKET BOT v3.9 STARTED\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "• A clear action every 30 min: LONG / SHORT / WAIT\n"
         "• Headline card + tabs: Trend, Futures, Macro, News, Levels, Stats\n"
