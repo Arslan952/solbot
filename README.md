@@ -1,8 +1,32 @@
-# BTC Market Intelligence Bot (v3.8)
+# BTC Market Intelligence Bot (v3.9)
 
 A Telegram bot that watches Bitcoin and the wider crypto market, explains what is happening in plain
 English, finds coins with technical + news setups, and sends LONG / SHORT / WAIT setups with a public track record.
 **It never places orders. Information only. Nobody can reliably predict pumps - it shows evidence and keeps score.**
+
+## New in v3.9 - PRO DATA (works for any coin and timeframe)
+The maths lives in `smc.py` (keep it next to `bot.py`; it is shared with the news bot). Every command answers with live data
+and has buttons to jump to the other modules / timeframes (the same message is edited in place).
+- `/structure` - swing sequence **HH / HL / LH / LL**, **BOS vs CHoCH**, the protected level whose break would flip the trend.
+- `/liquidity` - **buy-side / sell-side liquidity** (equal highs / lows), **sweeps vs genuine breakouts vs fake breakouts**,
+  **stop hunts** and **inducement** traps.
+- `/smc` - **order blocks**, **fair value gaps** (unfilled / partial / filled), **premium vs discount**, **OTE (62-79%)**,
+  and a 0-6 confluence score for long and short.
+- `/flow` - **CVD** (real Binance taker volume, or estimated), **volume profile with POC / value area / HVN / LVN**,
+  **absorption and exhaustion**, **order book** (spread, depth imbalance, walls), **market-order slippage** and
+  market-vs-limit cost.
+- `/perp` - **funding** (with the cost of holding a position), **open interest**, **long/short ratio**,
+  **liquidation cascades / squeezes**, and a combined price + OI + funding verdict.
+- `/mtf` - **multi-timeframe** alignment, **market regime** (trend / range / squeeze / volatile), **ATR** stops,
+  **Fibonacci** retracements + extensions, **anchored VWAP**.
+- `/pro` - one-screen sheet with the headline of all of the above.
+- **Risk tools:** `/size` (position size), `/rr` (risk:reward + break-even win rate), `/expectancy`, `/drawdown`
+  (+ recovery table), `/ruin` (risk of ruin simulation), `/leverage` (liquidation price, safest leverage).
+  `/expectancy`, `/drawdown` and `/ruin` use your own closed trades when you give no numbers.
+- Menu buttons: **🧠 Pro data** and **🧮 Risk tools**.
+Honest limits: the order-flow CVD is only *real* where taker-volume data exists (Binance candles); otherwise it is estimated
+and labelled so. Inducement and order-block detection are rule-based approximations of discretionary concepts - treat them as
+prompts to look at the chart, not as signals.
 
 ## New in v3.8 - a cleaner, calmer chat
 - **⚙️ Settings screen (`/settings`):** timezone, language, alert style, quiet hours, morning brief, digest, risk and
@@ -81,7 +105,7 @@ Every morning at your local time (default 07:30, set your timezone with `/tz`) t
 4. In Telegram send `/start` and tap your timezone, risk, language and alert style.
 
 ## Commands
-`/menu /settings /scan /analyze /scanstats /report /brief /dump /morning /why /coin /movers /weekend /plan /watch /unwatch /alert /digest`
+`/menu /settings /structure /liquidity /smc /flow /perp /mtf /pro /size /rr /expectancy /drawdown /ruin /leverage /scan /analyze /scanstats /report /brief /dump /morning /why /coin /movers /weekend /plan /watch /unwatch /alert /digest`
 `/coins /card /cards /cardstats /follow` (coin cards: BUY / SELL / WAIT with entry, stop, targets)
 `/trade /stats /chart /details /glossary /account /risk /pause /resume /tz /quiet /mode /lang /status /health /export /weekly /start /help`
 
