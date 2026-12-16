@@ -22,7 +22,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
       - name: Syntax check
-        run: python -m py_compile bot.py
+        run: python -m py_compile bot.py smc.py
       - name: Shell script check
         run: bash -n scripts/sync_state.sh
       - name: Unit tests (no real network)
