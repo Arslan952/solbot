@@ -173,6 +173,10 @@ def structure_lines(st, price):
     icon = {"UP": "🟢", "DOWN": "🔴"}.get(trend, "⚪")
     word = {"UP": "UPTREND (higher highs + higher lows)", "DOWN": "DOWNTREND (lower highs + lower lows)",
             "RANGE": "NO CLEAR STRUCTURE (range / not enough swings)"}[trend]
+    last = st["events"][-1] if st["events"] else None
+    if last and last["type"] == "CHoCH" and last["bars_ago"] <= 20 and trend in ("UP", "DOWN"):
+        word = (f"NEW {'UPTREND' if trend == 'UP' else 'DOWNTREND'} - just flipped by a CHoCH, not confirmed until a "
+                f"{'higher low' if trend == 'UP' else 'lower high'} holds")
     L.append(f"{icon} Structure: {word}")
     if st["sequence"]:
         L.append("Swing sequence (oldest → newest): " + " → ".join(st["sequence"]))
@@ -490,6 +494,7 @@ def premium_discount(d, st):
         ote = (lo + 0.62 * rng, lo + 0.79 * rng)
         mid = lo + 0.705 * rng
     return {"high": hi, "low": lo, "eq": (hi + lo) / 2, "pos": pos, "zone": "PREMIUM" if pos > 0.5 else "DISCOUNT",
+            "outside": "below" if pos < 0 else "above" if pos > 1 else None,
             "leg": "up" if leg_up else "down", "ote_low": min(ote), "ote_high": max(ote), "ote_mid": mid,
             "in_ote": min(ote) <= price <= max(ote)}
 
@@ -537,8 +542,12 @@ def smc_lines(price, obs, fvgs, pd_info, conf):
     L = []
     if pd_info:
         L.append(f"Dealing range {fmt_p(pd_info['low'])} → {fmt_p(pd_info['high'])} | equilibrium {fmt_p(pd_info['eq'])}")
-        L.append(f"Price at {pd_info['pos'] * 100:.0f}% of the range = {pd_info['zone']} "
-                 f"({'buy zone for longs' if pd_info['zone'] == 'DISCOUNT' else 'sell zone for shorts'})")
+        if pd_info.get("outside"):
+            L.append(f"Price is {pd_info['outside'].upper()} the whole dealing range (a breakout/breakdown) - premium/discount "
+                     "does not apply until a new range forms.")
+        else:
+            L.append(f"Price at {pd_info['pos'] * 100:.0f}% of the range = {pd_info['zone']} "
+                     f"({'buy zone for longs' if pd_info['zone'] == 'DISCOUNT' else 'sell zone for shorts'})")
         L.append(f"OTE ({pd_info['leg']}-leg retracement 62-79%): {fmt_p(pd_info['ote_low'])} - {fmt_p(pd_info['ote_high'])}"
                  f" (sweet spot {fmt_p(pd_info['ote_mid'])})" + ("  ← PRICE IS INSIDE" if pd_info["in_ote"] else ""))
     live = [o for o in obs if o["status"] != "broken"]
@@ -602,9 +611,9 @@ def volume_profile(d, bins=40, lookback=200, value_area=0.70):
     edges = np.linspace(lo, hi, bins + 1)
     prof = np.zeros(bins)
     for row in d.itertuples():
-        a = np.searchsorted(edges, row.low, side="right") - 1
-        b = np.searchsorted(edges, row.high, side="left") - 1
-        a, b = max(a, 0), min(max(b, a), bins - 1)
+        a = max(int(np.searchsorted(edges, row.low, side="right")) - 1, 0)
+        a = min(a, bins - 1)
+        b = min(max(int(np.searchsorted(edges, row.high, side="left")) - 1, a), bins - 1)
         prof[a:b + 1] += row.volume / (b - a + 1)
     total = prof.sum()
     poc_i = int(prof.argmax())
@@ -1160,12 +1169,387 @@ def size_lines(res, entry, stop, leverage=None):
 
 
 # ============================================================
-# 8. REPORTS  (plain text, shared by both bots - the bots only fetch data and send the text)
+# 8. PLAIN WORDS + WHAT TO DO  (turns the data into a decision)
+# ============================================================
+
+DISCLAIMER = "Analysis from the data above - not financial advice. Always use the stop; check the chart before acting."
+
+
+def _zone_candidates(side, price, obs, fvgs, pdi):
+    """Possible entry zones on the correct side of price: order block > FVG > OTE."""
+    want = "bullish" if side == "LONG" else "bearish"
+    out = []
+    for o in obs:
+        if o["side"] == want and o["status"] != "broken":
+            out.append({"name": "order block", "bottom": o["bottom"], "top": o["top"], "prio": 1,
+                        "note": f"{o['status']} order block"})
+    for f in fvgs:
+        if f["side"] == want and f["status"] != "filled":
+            out.append({"name": "fair value gap", "bottom": f["bottom"], "top": f["top"], "prio": 2, "note": f"{f['status']} fair value gap"})
+    if pdi and pdi.get("leg") == ("up" if side == "LONG" else "down"):
+        out.append({"name": "OTE zone", "bottom": pdi["ote_low"], "top": pdi["ote_high"], "prio": 3, "note": "62-79% retracement (OTE)"})
+    keep = []
+    for z in out:
+        if side == "LONG" and z["bottom"] <= price * 1.003 and (price - z["top"]) / price < 0.06:
+            keep.append(z)
+        elif side == "SHORT" and z["top"] >= price * 0.997 and (z["bottom"] - price) / price < 0.06:
+            keep.append(z)
+    return keep
+
+
+def _pick_zone(side, price, cands):
+    if not cands:
+        return None
+
+    def dist(z):
+        if z["bottom"] <= price <= z["top"]:
+            return 0.0
+        return (price - z["top"]) if side == "LONG" else (z["bottom"] - price)
+    best = sorted(cands, key=lambda z: (dist(z) > 0, z["prio"], abs(dist(z))))[0]
+    overlap = []
+    for z in cands:                                   # other KINDS of zone stacked on top of the chosen one
+        if z is not best and z["name"] != best["name"] and z["bottom"] <= best["top"] and z["top"] >= best["bottom"] \
+                and z["name"] not in overlap:
+            overlap.append(z["name"])
+    best = dict(best, inside=best["bottom"] <= price <= best["top"], overlaps=overlap)
+    return best
+
+
+def _targets(side, entry, risk, pools, st, vp, atr):
+    """Targets = real liquidity first (equal highs/lows, swing extremes, POC), measured move as a fallback."""
+    d = 1 if side == "LONG" else -1
+    cands = []
+    for p in pools:
+        if not p["swept"] and ((side == "LONG" and p["side"] == "BSL") or (side == "SHORT" and p["side"] == "SSL")):
+            lab = (f"equal {'highs' if side == 'LONG' else 'lows'} x{p['touches']}" if p["equal"] else
+                   f"swing {'high' if side == 'LONG' else 'low'}") + " (liquidity)"
+            cands.append((p["price"], lab))
+    if vp and (vp["poc"] - entry) * d > 0:
+        cands.append((vp["poc"], "volume POC"))
+    cands = sorted([c for c in cands if (c[0] - entry) * d > 0], key=lambda c: (c[0] - entry) * d)
+    out, last_r = [], 0.0
+    for k, (mn, fb) in enumerate(((1.2, 1.5), (2.2, 3.0))):
+        pick = None
+        for price, lab in cands:
+            r = (price - entry) * d / risk
+            if r >= max(mn, last_r + 0.4) and not any(abs(price - o["price"]) < 1e-12 for o in out):
+                pick = {"price": price, "label": lab}
+                break
+        if pick is None:
+            pick = {"price": entry + d * risk * max(fb, last_r + 0.8), "label": "measured move (no liquidity level there)"}
+        pick["rr"] = (pick["price"] - entry) * d / risk
+        out.append(pick)
+        last_r = pick["rr"]
+    return out
+
+
+def what_to_do(price, st, pools, br, hunts, obs, fvgs, pdi, conf, mtf=None, combo=None, reg=None, at=None, cvd=None, vp=None):
+    """The decision: action, confidence, plain-English reasons, a concrete plan (zone / stop / targets) or what to wait for."""
+    atr = st.get("atr") or (at["atr"] if at else price * 0.01)
+    pts = {"LONG": conf["LONG"]["score"], "SHORT": conf["SHORT"]["score"]}
+    why = {"LONG": list(conf["LONG"]["notes"]), "SHORT": list(conf["SHORT"]["notes"])}
+    cautions = []
+    if mtf:
+        if mtf["label"] == "BULLISH":
+            pts["LONG"] += 2
+            why["LONG"].append("higher timeframes are bullish")
+        elif mtf["label"] == "BEARISH":
+            pts["SHORT"] += 2
+            why["SHORT"].append("higher timeframes are bearish")
+    if combo:
+        v = combo["verdict"]
+        if v.startswith("🟢"):
+            pts["LONG"] += 1
+            why["LONG"].append("futures positioning is healthy (new longs, funding not stretched)")
+        elif v.startswith("🔴"):
+            pts["SHORT"] += 1
+            why["SHORT"].append("futures positioning is bearish (new shorts, funding not stretched)")
+        if "CROWDED LONG" in v:
+            pts["LONG"] -= 1
+            cautions.append("longs are crowded (funding/ratio) - a flush is likelier than a clean breakout")
+        elif "CROWDED SHORT" in v:
+            pts["SHORT"] -= 1
+            cautions.append("shorts are crowded (funding/ratio) - a squeeze up is likelier than a clean breakdown")
+    if cvd:
+        if cvd["delta_ratio10"] > 0.1:
+            pts["LONG"] += 1
+            why["LONG"].append("buyers are the aggressive side (CVD rising)")
+        elif cvd["delta_ratio10"] < -0.1:
+            pts["SHORT"] += 1
+            why["SHORT"].append("sellers are the aggressive side (CVD falling)")
+        if cvd["divergence"] == "bearish":
+            pts["LONG"] -= 1
+            cautions.append("bearish CVD divergence: price rose but buying did not confirm")
+        elif cvd["divergence"] == "bullish":
+            pts["SHORT"] -= 1
+            cautions.append("bullish CVD divergence: price fell but selling did not confirm")
+    if reg and reg["name"].startswith("SQUEEZE"):
+        cautions.append("volatility is compressed - a sharp breakout either way can come at any time; use smaller size")
+    elif reg and reg["name"].startswith("VOLATILE"):
+        cautions.append("volatility is very high - widen the stop, cut the size, avoid chasing candles")
+
+    edge = pts["LONG"] - pts["SHORT"]
+    side = "LONG" if edge > 0 else "SHORT" if edge < 0 else None
+    strength = max(pts.values())
+    quality = None
+    if side:
+        e = abs(edge)
+        quality = "A" if strength >= 7 and e >= 3 else "B" if strength >= 5 and e >= 2 else "C" if strength >= 3 and e >= 1 else None
+    res = {"side": side if quality else None, "quality": quality, "points": pts, "cautions": cautions, "plan": None,
+           "wait_for": [], "why": [], "atr": atr}
+
+    def wait_for_triggers():
+        w = []
+        hi, lo = st.get("last_high"), st.get("last_low")
+        if pdi:
+            if st["trend"] == "UP" and pdi["zone"] == "PREMIUM":
+                w.append(f"price to pull back into the discount / OTE area {fmt_p(pdi['ote_low'])} - {fmt_p(pdi['ote_high'])} (then look for a bullish candle)")
+            elif st["trend"] == "DOWN" and pdi["zone"] == "DISCOUNT":
+                w.append(f"price to rally into the premium / OTE area {fmt_p(pdi['ote_low'])} - {fmt_p(pdi['ote_high'])} (then look for a bearish candle)")
+        if st["trend"] == "UP" and st.get("protected"):
+            w.append(f"a candle CLOSE below {fmt_p(st['protected']['price'])} would flip the trend (CHoCH) - until then dips are for buying, not shorting")
+        elif st["trend"] == "DOWN" and st.get("protected"):
+            w.append(f"a candle CLOSE above {fmt_p(st['protected']['price'])} would flip the trend (CHoCH) - until then rallies are for selling, not buying")
+        elif st["trend"] == "RANGE" and hi and lo:
+            w.append(f"a candle CLOSE above {fmt_p(hi['price'])} (bullish breakout) or below {fmt_p(lo['price'])} (bearish breakdown), "
+                     "ideally on above-average volume")
+        up = sorted([p for p in pools if not p["swept"] and p["side"] == "BSL" and p["price"] > price], key=lambda p: p["price"])
+        dn = sorted([p for p in pools if not p["swept"] and p["side"] == "SSL" and p["price"] < price], key=lambda p: -p["price"])
+        if up and dn:
+            w.append(f"a sweep of liquidity at {fmt_p(up[0]['price'])} or {fmt_p(dn[0]['price'])} followed by a rejection candle (stop hunt = best reversal entry)")
+        return w[:3]
+
+    if not res["side"]:
+        res["why"] = ["the signals do not agree enough (no side has a clear edge)"]
+        res["wait_for"] = wait_for_triggers()
+        return res
+
+    side = res["side"]
+    res["why"] = why[side][:5]
+    zone = _pick_zone(side, price, _zone_candidates(side, price, obs, fvgs, pdi))
+    if not zone:
+        res["side"], res["quality"] = None, None
+        res["why"] = [f"the lean is {side.lower()} but there is no clean zone to trade from near price"]
+        res["wait_for"] = wait_for_triggers()
+        return res
+    d = 1 if side == "LONG" else -1
+    entry = price if zone["inside"] else (zone["top"] if side == "LONG" else zone["bottom"]) * 0.5 + (zone["bottom"] if side == "LONG" else zone["top"]) * 0.5
+    stop = (zone["bottom"] - 0.6 * atr) if side == "LONG" else (zone["top"] + 0.6 * atr)
+    risk = (entry - stop) * d
+    if risk <= 0:
+        res["side"], res["quality"] = None, None
+        res["wait_for"] = wait_for_triggers()
+        return res
+    tg = _targets(side, entry, risk, pools, st, vp, atr)
+    if risk / atr > 3.5:
+        cautions.append("the stop is wide (more than 3.5 ATR) - the position size must be small")
+    if not zone["inside"] and abs(entry - price) / price > 0.04:
+        cautions.append(f"the zone is {abs(entry - price) / price * 100:.1f}% away - it may take a while (or never get reached)")
+    status = ("live" if zone["inside"] else "pullback")
+    res["plan"] = {"side": side, "zone": zone, "entry": entry, "stop": stop, "targets": tg, "status": status,
+                   "risk_pct": risk / entry * 100, "rr1": tg[0]["rr"], "rr2": tg[1]["rr"]}
+    return res
+
+
+def action_lines(wd, header="🎯 WHAT TO DO NOW"):
+    L = [header]
+    plan, side = wd["plan"], wd["side"]
+    conf_word = {"A": "HIGH", "B": "MEDIUM", "C": "LOW"}.get(wd["quality"], "")
+    if plan:
+        z = plan["zone"]
+        word = "buy" if side == "LONG" else "sell"
+        if plan["status"] == "live":
+            L.append(f"👉 {side} SETUP IS LIVE - price is inside the {z['name']}. Enter only after a confirmation candle "
+                     f"({'bullish close back up' if side == 'LONG' else 'bearish close back down'}), not blindly. Confidence: {conf_word}.")
+        elif wd["quality"] == "C":
+            L.append(f"👉 WEAK LEAN {side} - only with small size, and only from the zone below. Confidence: {conf_word}.")
+        else:
+            L.append(f"👉 LOOK FOR {'LONGS' if side == 'LONG' else 'SHORTS'} - place a {word} LIMIT in the zone below and WAIT. "
+                     f"Do not chase the current price. Confidence: {conf_word}.")
+        L.append("Why:")
+        L += [f"• {w}" for w in wd["why"][:4]] or ["• the data leans this way"]
+        L.append("Plan:")
+        zone_txt = f"{fmt_p(z['bottom'])} - {fmt_p(z['top'])} ({z['note']}" + (f", overlaps {', '.join(z['overlaps'])}" if z["overlaps"] else "") + ")"
+        L.append(f"• {'Buy' if side == 'LONG' else 'Sell'} zone: {zone_txt}")
+        L.append(f"• Entry ≈ {fmt_p(plan['entry'])}" + (" (current price)" if plan["status"] == "live" else " (limit at the middle of the zone)"))
+        L.append(f"• Stop loss: {fmt_p(plan['stop'])} ({plan['risk_pct']:.2f}% away) - if price CLOSES beyond it, the idea is wrong")
+        for i, t in enumerate(plan["targets"], 1):
+            L.append(f"• Target {i}: {fmt_p(t['price'])} ({(t['price'] - plan['entry']) / plan['entry'] * 100:+.1f}%, R:R 1:{t['rr']:.1f}) - {t['label']}")
+        L.append(f"• Take half off at target 1, move the stop to entry, let the rest run. Size: /size {fmt_p(plan['entry']).replace(',', '')} {fmt_p(plan['stop']).replace(',', '')} 1")
+        L.append("Don't: chase a big green/red candle, or put the stop exactly on an obvious level (use the stop above).")
+    else:
+        L.append("👉 WAIT - there is no clean trade right now. Doing nothing is a position.")
+        L += [f"• {w}" for w in wd["why"]]
+        if wd["wait_for"]:
+            L.append("Wait for (any one of these):")
+            L += [f"• {w}" for w in wd["wait_for"]]
+    if wd["cautions"]:
+        L.append("Careful:")
+        L += [f"⚠️ {c}" for c in wd["cautions"][:3]]
+    L.append(DISCLAIMER)
+    return L
+
+
+# ---- short "in plain words" + "what to do" for the single-topic reports ----
+
+def plain_structure(st, price):
+    trend, prot = st["trend"], st.get("protected")
+    ev = st["events"][-1] if st["events"] else None
+    fresh = ev if (ev and ev["type"] == "CHoCH" and ev["bars_ago"] <= 15 and ev["dir"] == ("up" if trend == "UP" else "down")) else None
+    if fresh:
+        up = trend == "UP"
+        say = (f"A CHoCH {fresh['dir']} just happened ({fresh['bars_ago']} candles ago): price broke {'up' if up else 'down'}ward "
+               f"against the previous trend. That is an early sign the direction is changing - not a confirmed "
+               f"{'uptrend' if up else 'downtrend'} yet.")
+        do = [(f"Look for BUYS only on a pullback that HOLDS above the last low ({fmt_p(prot['price']) if prot else 'the recent low'}); "
+               "do not short into it." if up else
+               f"Look for SELLS only on a bounce that FAILS below the last high ({fmt_p(prot['price']) if prot else 'the recent high'}); "
+               "do not buy into it."),
+              "After a CHoCH, wait for a pullback that HOLDS before trusting the new direction."]
+        return [say], do
+    if trend == "UP":
+        say = "Buyers are winning: price keeps making higher highs and higher lows."
+        do = ["Look for BUYS on pullbacks (near the last higher low / order block).",
+              "Do not short unless a candle CLOSES below " + (fmt_p(prot["price"]) if prot else "the last higher low") + " (that would be a CHoCH)."]
+    elif trend == "DOWN":
+        say = "Sellers are winning: price keeps making lower highs and lower lows."
+        do = ["Look for SELLS on rallies (near the last lower high / order block).",
+              "Do not buy unless a candle CLOSES above " + (fmt_p(prot["price"]) if prot else "the last lower high") + " (that would be a CHoCH)."]
+    else:
+        say = "There is no clear trend yet - price is moving sideways or there are too few swings."
+        hi, lo = st.get("last_high"), st.get("last_low")
+        do = ["Wait: no trend means no edge from structure.",
+              (f"Act on a candle CLOSE above {fmt_p(hi['price'])} (bullish) or below {fmt_p(lo['price'])} (bearish)." if hi and lo
+               else "Wait for a clear swing break.")]
+    if ev and ev["type"] == "CHoCH" and ev["bars_ago"] <= 15:
+        say += f" A CHoCH {ev['dir']} just happened ({ev['bars_ago']} candles ago) - an early sign the direction may be changing."
+        do.append("After a CHoCH, wait for a pullback that HOLDS before trusting the new direction.")
+    return [say], do
+
+
+def plain_liquidity(price, pools, br, hunts):
+    up = sorted([p for p in pools if not p["swept"] and p["side"] == "BSL" and p["price"] > price], key=lambda p: p["price"])
+    dn = sorted([p for p in pools if not p["swept"] and p["side"] == "SSL" and p["price"] < price], key=lambda p: -p["price"])
+    near = None
+    if up and dn:
+        near = up[0] if abs(up[0]["dist_pct"]) < abs(dn[0]["dist_pct"]) else dn[0]
+    else:
+        near = (up or dn or [None])[0]
+    say = ("Traders' stop orders are piled " + (f"just {'above' if near['side'] == 'BSL' else 'below'} {fmt_p(near['price'])} "
+          f"({near['dist_pct']:+.2f}% away) - price is often pulled there first." if near else "nowhere obvious near price right now."))
+    do = []
+    if hunts:
+        h = hunts[0]
+        do.append(f"A {h['direction']} stop hunt just happened at {fmt_p(h['level'])}: the safest entry is "
+                  f"{'a long' if h['direction'] == 'bullish' else 'a short'} on a retest of that level, with the stop beyond the wick.")
+    elif br:
+        b = br[0]
+        if b["kind"] == "GENUINE BREAKOUT":
+            do.append(f"Genuine breakout of {fmt_p(b['level'])}: don't fade it; buy/sell a retest that HOLDS.")
+        elif b["kind"] in ("SWEEP", "FAKE BREAKOUT"):
+            do.append(f"{b['kind'].title()} at {fmt_p(b['level'])}: price was rejected - trade in the direction of the rejection, not the break.")
+        else:
+            do.append(f"Level {fmt_p(b['level'])} was just broken but not confirmed: wait for the next candle to close before acting.")
+    else:
+        do.append("No recent sweep: do not trade against a level until price reaches it and rejects.")
+    do.append("Keep stops about 0.5 ATR BEYOND equal highs/lows so a normal sweep does not stop you out.")
+    return [say], do
+
+
+def plain_smc(price, pdi, conf):
+    if not pdi:
+        return ["There is not enough swing data to define a range."], ["Wait for clearer swings."]
+    if pdi.get("outside"):
+        return [f"Price has moved {pdi['outside']} its whole recent range (a breakout/breakdown), so 'cheap vs expensive' "
+                "does not apply until a new range forms."], []
+    cheap = pdi["zone"] == "DISCOUNT"
+    say = (f"Price is in the {'cheap (discount)' if cheap else 'expensive (premium)'} half of its recent range "
+           f"({pdi['pos'] * 100:.0f}% of the way up). " + ("Buying here is better value than selling." if cheap else "Selling here is better value than buying."))
+    return [say], []
+
+
+def plain_flow(cvd, vp, ae, book):
+    parts = []
+    r = cvd["delta_ratio10"]
+    parts.append("Recent aggression is " + ("mostly BUYING" if r > 0.1 else "mostly SELLING" if r < -0.1 else "balanced") +
+                 ("" if cvd["real"] else " (estimated)") + ".")
+    if vp:
+        parts.append("Price is " + ("above" if vp["price"] > vp["vah"] else "below" if vp["price"] < vp["val"] else "inside") +
+                     f" the area where most trading happened ({fmt_p(vp['val'])} - {fmt_p(vp['vah'])}).")
+    do = []
+    if cvd["divergence"] == "bearish":
+        do.append("Bearish divergence: do not add longs; tighten stops on existing ones.")
+    elif cvd["divergence"] == "bullish":
+        do.append("Bullish divergence: do not add shorts; a bounce is likelier.")
+    elif vp and vp["price"] > vp["vah"] and r > 0.1:
+        do.append(f"Trend-up flow: buy pullbacks toward {fmt_p(vp['vah'])} / the POC {fmt_p(vp['poc'])}; avoid shorting.")
+    elif vp and vp["price"] < vp["val"] and r < -0.1:
+        do.append(f"Trend-down flow: sell rallies toward {fmt_p(vp['val'])} / the POC {fmt_p(vp['poc'])}; avoid buying.")
+    elif vp and vp["val"] <= vp["price"] <= vp["vah"]:
+        do.append(f"Fair-value rotation: buy near {fmt_p(vp['val'])} / sell near {fmt_p(vp['vah'])} with small size, or wait for a close outside the area.")
+    recent = sorted(ae, key=lambda e: e["bars_ago"])
+    if recent and recent[0]["bars_ago"] <= 5:
+        e = recent[0]
+        do.append(f"Recent {e['type'].lower()} ({e['side']}): " + ("selling is being absorbed - buy only after a close above that candle's high."
+                  if e["type"] == "ABSORPTION" and e["side"] == "bullish" else "buying is being absorbed - sell only after a close below that candle's low."
+                  if e["type"] == "ABSORPTION" else "the move is running out of fuel - do not chase it."))
+    if book:
+        do.append("Use LIMIT orders" + (" (this book is thin: a market order costs extra)" if book["spread_bps"] > 5 else "") + ": a market order pays the spread + a taker fee.")
+    return parts, do or ["No strong order-flow edge: rely on structure and levels."]
+
+
+def plain_perp(combo, funding, pc, oc):
+    v = combo["verdict"]
+    say = v[2:] if v[:2] in ("🟢", "🔴", "⚠️", "🟠", "⚪") else v
+    if v.startswith("🟢"):
+        do = ["Longs have genuine support: buy pullbacks, but keep an eye on funding (it must not get stretched)."]
+    elif v.startswith("🔴"):
+        do = ["Shorts are building with real money: sell rallies, but watch for funding turning very negative."]
+    elif "CROWDED LONG" in v:
+        do = ["Do NOT chase longs. Wait for a flush/pullback; if you are long, tighten the stop or take partial profit."]
+    elif "CROWDED SHORT" in v:
+        do = ["Do NOT chase shorts. A squeeze up is likely; if you are short, tighten the stop or take partial profit."]
+    elif v.startswith("🟠"):
+        do = ["The move is fine but getting crowded: take profits earlier, add only on pullbacks, no chasing."]
+    else:
+        do = ["Derivatives give no edge: decide from structure, liquidity and levels."]
+    for f in combo["flags"][:2]:
+        if "cascade" in f.lower() or "squeeze" in f.lower():
+            do.append("After a cascade/squeeze wait for open interest to stabilise before catching the bounce; use small size.")
+            break
+    return [say], do
+
+
+def plain_mtf(m, reg):
+    say = f"Overall the timeframes are {m['label']}. {m['narrative']}"
+    nar = m["narrative"]
+    if nar.startswith("ALIGNED"):
+        do = [f"Trade WITH the {m['label'].lower()} trend: enter on pullbacks on the lower timeframe, not on breakouts of the move."]
+    elif nar.startswith("COUNTER"):
+        do = ["The short-term move goes against the bigger trend: wait for the lower timeframe to turn back with the big trend, "
+              "or trade it small and quick."]
+    else:
+        do = ["Wait for a trigger on the lower timeframe in the direction of the higher one."]
+    do.append(f"Regime '{reg['name'].title()}': {reg['playbook']}")
+    return [say], do
+
+
+# ============================================================
+# 9. REPORTS  (plain text, shared by both bots - the bots only fetch data and send the text)
 # ============================================================
 
 def _head(title, coin, tf, price):
     return [f"{title} - {coin} {tf}" if tf else f"{title} - {coin}", "━━━━━━━━━━━━━━━━━━━━",
             f"Price {fmt_p(price)}", ""]
+
+
+def _wrap(head, plain, body, do, glossary=None):
+    L = list(head) + ["📝 IN PLAIN WORDS"] + list(plain) + [""] + list(body)
+    L += ["", "🎯 WHAT TO DO NOW"] + [f"• {x}" for x in do]
+    if glossary:
+        L += ["", glossary]
+    L.append(DISCLAIMER)
+    return "\n".join(L)
 
 
 def report_structure(coin, tf, df):
@@ -1174,10 +1558,9 @@ def report_structure(coin, tf, df):
         return f"Not enough {tf} candles for {coin} (need 30+)."
     st = structure_state(d)
     price = float(d["close"].iloc[-1])
-    L = _head("📐 MARKET STRUCTURE", coin, tf, price) + structure_lines(st, price)
-    L += ["", "How to read: HH/HL = buyers keep winning; LH/LL = sellers keep winning. A BOS means the trend continues; "
-              "a CHoCH is the FIRST break against it (an early reversal warning, not a signal by itself)."]
-    return "\n".join(L)
+    plain, do = plain_structure(st, price)
+    return _wrap(_head("📐 MARKET STRUCTURE", coin, tf, price), plain, structure_lines(st, price), do,
+                 "HH/HL = buyers winning, LH/LL = sellers winning. BOS = trend continues; CHoCH = first break against it (early warning).")
 
 
 def report_liquidity(coin, tf, df):
@@ -1190,13 +1573,12 @@ def report_liquidity(coin, tf, df):
     br = classify_breaks(d, pools)
     hunts = stop_hunts(d, br)
     ind = inducement(d, st)
-    L = _head("💧 LIQUIDITY MAP", coin, tf, price) + liquidity_lines(price, pools, br, hunts, ind)
-    L += ["", "How to read: stops cluster above equal highs and below equal lows - price is often pulled there first. "
-              "A wick through + close back inside = SWEEP (grab). A close beyond that HOLDS on volume = genuine breakout."]
-    return "\n".join(L)
+    plain, do = plain_liquidity(price, pools, br, hunts)
+    return _wrap(_head("💧 LIQUIDITY MAP", coin, tf, price), plain, liquidity_lines(price, pools, br, hunts, ind), do,
+                 "Sweep = wick through + close back inside (stops grabbed). Genuine breakout = close beyond that HOLDS on volume.")
 
 
-def report_smc(coin, tf, df):
+def report_smc(coin, tf, df, mtf=None, combo=None, cvd=None):
     d = prep(df)
     if len(d) < 40:
         return f"Not enough {tf} candles for {coin} (need 40+)."
@@ -1204,11 +1586,15 @@ def report_smc(coin, tf, df):
     price = float(d["close"].iloc[-1])
     pools = liquidity_pools(d)
     br = classify_breaks(d, pools)
+    hunts = stop_hunts(d, br)
     obs, fvgs, pdi = order_blocks(d, st), fair_value_gaps(d), premium_discount(d, st)
     conf = smc_confluence(price, st, pools, br, obs, fvgs, pdi)
-    L = _head("🧱 SMART-MONEY ZONES", coin, tf, price) + smc_lines(price, obs, fvgs, pdi, conf)
-    L += ["", "How to read: the best idea combines a liquidity sweep, a structure break, and a retest of an unmitigated "
-              "order block / FVG inside the discount (longs) or premium (shorts). More boxes ticked = higher quality."]
+    reg, at = market_regime(d, st), atr_stats(d)
+    wd = what_to_do(price, st, pools, br, hunts, obs, fvgs, pdi, conf, mtf, combo, reg, at, cvd, None)
+    plain, _ = plain_smc(price, pdi, conf)
+    L = list(_head("🧱 SMART-MONEY ZONES", coin, tf, price)) + ["📝 IN PLAIN WORDS"] + plain + [""] + smc_lines(price, obs, fvgs, pdi, conf)
+    L += [""] + action_lines(wd)
+    L.append(f"(Based on this {tf} chart only - /mtf and /pro add the bigger picture.)")
     return "\n".join(L)
 
 
@@ -1221,7 +1607,7 @@ def report_flow(coin, tf, df, taker_buy=None, book=None, taker_fee=0.001, maker_
     cvd = cvd_analysis(d, tb)
     vp = volume_profile(d)
     ae = absorption_exhaustion(d, tb)
-    bm, fills = None, []
+    bm, fills, L_cost = None, [], None
     if book and book.get("bids") and book.get("asks"):
         bm = book_metrics(book["bids"], book["asks"])
         for usd in sizes:
@@ -1229,16 +1615,14 @@ def report_flow(coin, tf, df, taker_buy=None, book=None, taker_fee=0.001, maker_
         mid_size = sizes[min(1, len(sizes) - 1)]
         f = market_order_fill(book["asks"], mid_size, "buy", bm["mid"])
         L_cost = order_cost(mid_size, taker_fee, maker_fee, f["slippage_bps"] if f else 0.0)
-    else:
-        L_cost = None
-    L = _head("🌊 ORDER FLOW", coin, tf, price) + flow_lines(cvd, vp, ae, bm, fills, price)
+    body = flow_lines(cvd, vp, ae, bm, fills, price)
     if L_cost:
-        L.append(f"Market vs limit on ${sizes[min(1, len(sizes) - 1)]:,.0f}: market order costs about ${L_cost['market_cost']:,.2f} "
-                 f"(taker fee + slippage), a limit order at the touch ≈ ${L_cost['limit_cost']:,.2f} (maker fee) - "
-                 f"saves ${L_cost['saving']:,.2f} but only if it gets filled.")
-    L += ["", "How to read: CVD shows who is aggressive (market orders). Price up + CVD down = weak. Volume profile: the POC is "
-              "the 'fair price' magnet; price tends to travel fast through low-volume nodes."]
-    return "\n".join(L)
+        body.append(f"Market vs limit on ${sizes[min(1, len(sizes) - 1)]:,.0f}: market order costs about ${L_cost['market_cost']:,.2f} "
+                    f"(taker fee + slippage), a limit order at the touch ≈ ${L_cost['limit_cost']:,.2f} (maker fee) - "
+                    f"saves ${L_cost['saving']:,.2f} but only if it gets filled.")
+    plain, do = plain_flow(cvd, vp, ae, bm)
+    return _wrap(_head("🌊 ORDER FLOW", coin, tf, price), plain, body, do,
+                 "CVD = who is hitting the market (aggressive). POC = the fair-price magnet. Price moves fast through low-volume nodes.")
 
 
 def report_perp(coin, price_hist, oi_hist, funding, ls, liq_long=None, liq_short=None, window_label="24h"):
@@ -1248,12 +1632,12 @@ def report_perp(coin, price_hist, oi_hist, funding, ls, liq_long=None, liq_short
     oc = pct_chg(oi_hist[-1], oi_hist[0]) if len(oi_hist) >= 2 else None
     cascade = liquidation_cascade(price_hist, oi_hist, liq_long, liq_short) if len(price_hist) >= 3 and len(oi_hist) >= 3 else None
     combo = combine_derivs(pc, oc, funding, ls, cascade)
-    L = _head("📈 PERPETUAL FUTURES", coin, "", price) if price else [f"📈 PERPETUAL FUTURES - {coin}", "━━━━━━━━━━━━━━━━━━━━", ""]
-    L += perp_lines(pc if pc is not None else 0.0, oc, funding, ls, cascade, combo,
-                    oi_usd=oi_hist[-1] if oi_hist else None, window_label=window_label)
-    L += ["", "How to read: price + open interest tell you whether NEW money is entering. Funding tells you how crowded one side is. "
-              "Crowded + a trigger (sharp move) = liquidation cascade."]
-    return "\n".join(L)
+    head = _head("📈 PERPETUAL FUTURES", coin, "", price) if price else [f"📈 PERPETUAL FUTURES - {coin}", "━━━━━━━━━━━━━━━━━━━━", ""]
+    body = perp_lines(pc if pc is not None else 0.0, oc, funding, ls, cascade, combo,
+                      oi_usd=oi_hist[-1] if oi_hist else None, window_label=window_label)
+    plain, do = plain_perp(combo, funding, pc, oc)
+    return _wrap(head, plain, body, do,
+                 "Price + open interest = is NEW money entering? Funding = how crowded one side is. Crowded + a sharp move = liquidation cascade.")
 
 
 def report_mtf(coin, dfs, main_tf="1h"):
@@ -1266,27 +1650,29 @@ def report_mtf(coin, dfs, main_tf="1h"):
     st = structure_state(main)
     price = float(main["close"].iloc[-1])
     reg, at = market_regime(main, st), atr_stats(main)
-    L = _head("🧭 MULTI-TIMEFRAME + CONTEXT", coin, "", price) + mtf_lines(m)
-    L += ["", f"Regime ({main_tf}): {reg['name']} (ADX {reg['adx']:.0f}, ATR percentile {reg['atr_pctile']:.0f}, "
-              f"squeeze percentile {reg['bb_width_pctile']:.0f})", f"→ {reg['playbook']}",
-          f"Volatility: ATR {fmt_p(at['atr'])} = {at['atr_pct']:.2f}% of price ({at['label']}, {at['percentile']:.0f}th percentile)",
-          f"ATR stops: 1× {fmt_p(at['stops'][1.0][0])} | 1.5× {fmt_p(at['stops'][1.5][0])} | 2× {fmt_p(at['stops'][2.0][0])} (longs; mirror for shorts)"]
+    body = mtf_lines(m)
+    body += ["", f"Regime ({main_tf}): {reg['name']} (ADX {reg['adx']:.0f}, ATR percentile {reg['atr_pctile']:.0f}, "
+                 f"squeeze percentile {reg['bb_width_pctile']:.0f})",
+             f"Volatility: ATR {fmt_p(at['atr'])} = {at['atr_pct']:.2f}% of price ({at['label']}, {at['percentile']:.0f}th percentile)",
+             f"ATR stops: 1× {fmt_p(at['stops'][1.0][0])} | 1.5× {fmt_p(at['stops'][1.5][0])} | 2× {fmt_p(at['stops'][2.0][0])} (longs; mirror for shorts)"]
     pdi = premium_discount(main, st)
     if pdi:
         fb = fib_levels(pdi["high"], pdi["low"], pdi["leg"])
-        L += ["", f"Fibonacci of the {pdi['leg']}-leg {fmt_p(pdi['low'])} → {fmt_p(pdi['high'])}:",
-              "Retracements: " + " | ".join(f"{k:g}: {fmt_p(v)}" for k, v in fb["retracements"].items() if k in (0.382, 0.5, 0.618, 0.786)),
-              "Extensions:   " + " | ".join(f"{k:g}: {fmt_p(v)}" for k, v in fb["extensions"].items() if k in (1.272, 1.618, 2.0))]
+        body += ["", f"Fibonacci of the {pdi['leg']}-leg {fmt_p(pdi['low'])} → {fmt_p(pdi['high'])}:",
+                 "Retracements: " + " | ".join(f"{k:g}: {fmt_p(v)}" for k, v in fb["retracements"].items() if k in (0.382, 0.5, 0.618, 0.786)),
+                 "Extensions:   " + " | ".join(f"{k:g}: {fmt_p(v)}" for k, v in fb["extensions"].items() if k in (1.272, 1.618, 2.0))]
     vw = vwap_set(main, st)
     if vw:
-        L += ["", "Anchored VWAP (fair price of everyone who bought/sold since the anchor):"]
+        body += ["", "Anchored VWAP (fair price of everyone who bought/sold since the anchor):"]
         for name, v in vw.items():
-            L.append(f"• from {name}: {fmt_p(v['vwap'])} (band {fmt_p(v['lower'])} - {fmt_p(v['upper'])}) - price {v['price_vs']} by {abs(v['dist_pct']):.2f}%")
-    return "\n".join(L)
+            body.append(f"• from {name}: {fmt_p(v['vwap'])} (band {fmt_p(v['lower'])} - {fmt_p(v['upper'])}) - price {v['price_vs']} by {abs(v['dist_pct']):.2f}%")
+    plain, do = plain_mtf(m, reg)
+    return _wrap(_head("🧭 MULTI-TIMEFRAME + CONTEXT", coin, "", price), plain, body, do,
+                 "Higher timeframes set the bias; lower ones give the entry. ATR = normal candle size (use it for stops).")
 
 
-def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None):
-    """One compact sheet with the headline of every module."""
+def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None, perp_data=None):
+    """One compact sheet: the headline of every module + the full decision."""
     d = prep(df)
     if len(d) < 40:
         return f"Not enough {tf} candles for {coin} (need 40+)."
@@ -1294,12 +1680,44 @@ def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None):
     price = float(d["close"].iloc[-1])
     pools = liquidity_pools(d)
     br = classify_breaks(d, pools)
+    hunts = stop_hunts(d, br)
     obs, fvgs, pdi = order_blocks(d, st), fair_value_gaps(d), premium_discount(d, st)
     conf = smc_confluence(price, st, pools, br, obs, fvgs, pdi)
     tb = taker_buy if (taker_buy is not None and len(taker_buy) == len(d)) else None
     cvd, vp, ae = cvd_analysis(d, tb), volume_profile(d), absorption_exhaustion(d, tb)
     reg, at = market_regime(d, st), atr_stats(d)
+    combo, perp_line = None, perp
+    if perp_data and (perp_data.get("funding") is not None or perp_data.get("oi")):
+        ph, oh = perp_data.get("price") or [], perp_data.get("oi") or []
+        pc = pct_chg(ph[-1], ph[0]) if len(ph) >= 2 else None
+        oc = pct_chg(oh[-1], oh[0]) if len(oh) >= 2 else None
+        casc = liquidation_cascade(ph, oh) if len(ph) >= 3 and len(oh) >= 3 else None
+        combo = combine_derivs(pc, oc, perp_data.get("funding"), perp_data.get("ls"), casc)
+        bits = []
+        if perp_data.get("funding") is not None:
+            bits.append(f"funding {perp_data['funding'] * 100:+.4f}%")
+        if oc is not None:
+            bits.append(f"OI {oc:+.1f}% / 24h")
+        if perp_data.get("ls") is not None:
+            bits.append(f"L/S {perp_data['ls']:.2f}")
+        perp_line = " | ".join(bits) + (f" → {combo['verdict'][2:].split(' (')[0].split(' - ')[0]}" if combo else "")
+    m = None
+    if dfs:
+        good = {k: v for k, v in dfs.items() if v is not None and len(v) >= 30}
+        if good:
+            m = mtf_alignment(good)
+    wd = what_to_do(price, st, pools, br, hunts, obs, fvgs, pdi, conf, m, combo, reg, at, cvd, vp)
+
     L = _head("🧠 PRO DATA SHEET", coin, tf, price)
+    # one-line verdict first, so the answer is the first thing you read
+    plain_bits = []
+    if wd["plan"]:
+        pl = wd["plan"]
+        plain_bits.append(f"{pl['side']} idea ({ {'A': 'high', 'B': 'medium', 'C': 'low'}[wd['quality']] } confidence): "
+                          f"{'zone is live now' if pl['status'] == 'live' else 'wait for a pullback into the zone'}.")
+    else:
+        plain_bits.append("No clean trade right now - waiting is the right call.")
+    L += ["📝 IN PLAIN WORDS"] + plain_bits + [""]
     ev = st["events"][-1] if st["events"] else None
     L.append(f"📐 Structure: {st['trend']} | " + (f"last: {ev['type']} {ev['dir']} {ev['bars_ago']} candles ago" if ev else "no break yet")
              + (f" | protected {st['protected']['side']} {fmt_p(st['protected']['price'])}" if st["protected"] else ""))
@@ -1309,7 +1727,8 @@ def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None):
              + (f"SSL {fmt_p(dn[0]['price'])} ({dn[0]['dist_pct']:+.1f}%)" if dn else "no SSL below")
              + (f" | last: {br[0]['kind']} of {br[0]['side']} {br[0]['bars_ago']} candles ago" if br else ""))
     if pdi:
-        L.append(f"🧱 SMC: {pdi['zone']} {pdi['pos'] * 100:.0f}% of range | OTE {fmt_p(pdi['ote_low'])}-{fmt_p(pdi['ote_high'])}"
+        zone_txt = (f"{pdi['outside'].upper()} the range" if pdi.get("outside") else f"{pdi['zone']} {pdi['pos'] * 100:.0f}% of range")
+        L.append(f"🧱 SMC: {zone_txt} | OTE {fmt_p(pdi['ote_low'])}-{fmt_p(pdi['ote_high'])}"
                  + (" (price inside)" if pdi["in_ote"] else "") + f" | confluence LONG {conf['LONG']['score']}/6, SHORT {conf['SHORT']['score']}/6")
     flow = f"🌊 Flow: delta {cvd['delta_ratio10'] * 100:+.0f}% ({'real' if cvd['real'] else 'est.'})"
     if vp:
@@ -1320,16 +1739,13 @@ def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None):
         e = sorted(ae, key=lambda x: x["bars_ago"])[0]
         flow += f" | {e['type'].lower()} ({e['side']}) {e['bars_ago']} candles ago"
     L.append(flow)
-    if perp:
-        L.append("📈 Perps: " + perp)
-    if dfs:
-        m = mtf_alignment({k: v for k, v in dfs.items() if v is not None and len(v) >= 30})
+    if perp_line:
+        L.append("📈 Perps: " + perp_line)
+    if m:
         L.append(f"🧭 MTF: {m['label']} - {m['narrative']}")
     L.append(f"🌡 Regime: {reg['name']} | ATR {at['atr_pct']:.2f}% ({at['label']})")
-    bias = ("LONG" if conf["LONG"]["score"] > conf["SHORT"]["score"] + 1 else
-            "SHORT" if conf["SHORT"]["score"] > conf["LONG"]["score"] + 1 else "NEUTRAL")
-    L += ["", f"Bottom line: smart-money lean = {bias} (LONG {conf['LONG']['score']} vs SHORT {conf['SHORT']['score']}). "
-              "Use /structure /liquidity /smc /flow /perp /mtf for the detail. Analysis only - not advice."]
+    L += [""] + action_lines(wd)
+    L.append("Detail: /structure /liquidity /smc /flow /perp /mtf")
     return "\n".join(L)
 
 
