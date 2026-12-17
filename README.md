@@ -19,7 +19,12 @@ and has buttons to jump to the other modules / timeframes (the same message is e
   **liquidation cascades / squeezes**, and a combined price + OI + funding verdict.
 - `/mtf` - **multi-timeframe** alignment, **market regime** (trend / range / squeeze / volatile), **ATR** stops,
   **Fibonacci** retracements + extensions, **anchored VWAP**.
-- `/pro` - one-screen sheet with the headline of all of the above.
+- `/pro` - one-screen sheet with the headline of all of the above **and the decision**.
+- **Every report now ends with "WHAT TO DO NOW" and starts with "IN PLAIN WORDS".** The decision is built from the data:
+  LOOK FOR LONGS / LOOK FOR SHORTS / SETUP IS LIVE / WEAK LEAN / WAIT, with confidence, the reasons in plain English,
+  the buy/sell zone, stop loss, two targets (real liquidity levels first) with R:R, a ready `/size` command, what would
+  change the call (for example "wait for a close above X"), and cautions (crowded positioning, volatile regime, wide stop).
+  When the signals disagree it says WAIT and tells you exactly what to wait for.
 - **Risk tools:** `/size` (position size), `/rr` (risk:reward + break-even win rate), `/expectancy`, `/drawdown`
   (+ recovery table), `/ruin` (risk of ruin simulation), `/leverage` (liquidation price, safest leverage).
   `/expectancy`, `/drawdown` and `/ruin` use your own closed trades when you give no numbers.
