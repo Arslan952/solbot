@@ -2706,7 +2706,7 @@ def build_pro_report(module, coin, tf):
         return smc.report_flow(coin, tf, df, taker_buy=taker, book=get_order_book(coin))
     dfs = {t: pro_candles(coin, t)[0] for t in ("1h", "4h", "1d")}
     return smc.report_pro(coin, tf, df, dfs={t: d for t, d in dfs.items() if d is not None},
-                          perp=perp_summary_line(coin), taker_buy=taker)
+                          perp_data=get_perp_bundle(coin), taker_buy=taker)
 
 
 def pro_nav(module, coin, tf):
