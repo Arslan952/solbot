@@ -16,6 +16,8 @@ Contents
   7. Risk maths         : position size, R:R, expectancy, drawdown, risk of ruin, leverage / liquidation
 """
 import math
+import re
+import time
 
 import numpy as np
 import pandas as pd
@@ -194,7 +196,7 @@ def structure_lines(st, price):
         for e in reversed(ev):
             word = ("Break of Structure (trend continues)" if e["type"] == "BOS"
                     else "CHANGE OF CHARACTER (possible reversal)")
-            L.append(f"• {e['type']} {e['dir'].upper()} at {fmt_p(e['level'])} - {word}, {e['bars_ago']} candles ago")
+            L.append(f"• {e['type']} {e['dir'].upper()} at {fmt_p(e['level'])} - {word}, {_candles(e['bars_ago'])} ago")
     else:
         L.append("No structure break confirmed yet.")
     return L
@@ -355,11 +357,11 @@ def liquidity_lines(price, pools, breaks, hunts, ind):
     if breaks:
         L.append("Recent level breaks:")
         for b in breaks[:3]:
-            L.append(f"• {b['kind']} of {b['side']} {fmt_p(b['level'])} {b['bars_ago']} candles ago - {b['why']}")
+            L.append(f"• {b['kind']} of {b['side']} {fmt_p(b['level'])} {_candles(b['bars_ago'])} ago - {b['why']}")
     if hunts:
         h = hunts[0]
         L.append(f"🎯 Stop hunt: {h['direction'].upper()} - level {fmt_p(h['level'])} was swept, then price moved "
-                 f"{h['move_atr']:.1f} ATR the other way ({h['bars_ago']} candles ago).")
+                 f"{h['move_atr']:.1f} ATR the other way ({_candles(h['bars_ago'])} ago).")
     taken = [i for i in ind if i["taken"]]
     pending = [i for i in ind if not i["taken"]]
     if taken:
@@ -547,7 +549,7 @@ def smc_lines(price, obs, fvgs, pd_info, conf):
                      "does not apply until a new range forms.")
         else:
             L.append(f"Price at {pd_info['pos'] * 100:.0f}% of the range = {pd_info['zone']} "
-                     f"({'buy zone for longs' if pd_info['zone'] == 'DISCOUNT' else 'sell zone for shorts'})")
+                     f"({'cheap half of the range' if pd_info['zone'] == 'DISCOUNT' else 'expensive half of the range'})")
         L.append(f"OTE ({pd_info['leg']}-leg retracement 62-79%): {fmt_p(pd_info['ote_low'])} - {fmt_p(pd_info['ote_high'])}"
                  f" (sweet spot {fmt_p(pd_info['ote_mid'])})" + ("  ← PRICE IS INSIDE" if pd_info["in_ote"] else ""))
     live = [o for o in obs if o["status"] != "broken"]
@@ -559,9 +561,9 @@ def smc_lines(price, obs, fvgs, pd_info, conf):
     L.append("Fair value gaps (imbalances price tends to revisit):")
     L += [f"• {f['side'].upper()} FVG {fmt_p(f['bottom'])} - {fmt_p(f['top'])} ({f['status']}, {f['size_atr']:.1f} ATR, "
           f"{(f['mid'] - price) / price * 100:+.2f}% away)" for f in open_f] or ["• none open nearby"]
-    for side in ("LONG", "SHORT"):
+    for side, name in (("LONG", "Bullish"), ("SHORT", "Bearish")):
         c = conf[side]
-        L.append(f"Confluence {side}: {c['score']}/6 ({c['grade']})" + (" - " + ", ".join(c["notes"]) if c["notes"] else ""))
+        L.append(f"{name} checks lined up: {c['score']}/6 ({c['grade']})" + (" - " + ", ".join(c["notes"]) if c["notes"] else ""))
     return L
 
 
@@ -738,7 +740,7 @@ def flow_lines(cvd, vp, ae, book, fills, price):
     if ae:
         L.append("Absorption / exhaustion in the last candles:")
         for e in sorted(ae, key=lambda x: x["bars_ago"])[:3]:
-            L.append(f"• {e['type']} ({e['side']}) {e['bars_ago']} candles ago, volume {e['vol_ratio']:.1f}x - {e['note']}")
+            L.append(f"• {e['type']} ({e['side']}) {_candles(e['bars_ago'])} ago, volume {e['vol_ratio']:.1f}x - {e['note']}")
     else:
         L.append("No absorption / exhaustion signature in the last candles.")
     if book:
@@ -1363,193 +1365,487 @@ def nearest_levels(price, st, pools):
             min([x for x in above if x > price], default=None))
 
 
-def market_now(st, price, reg=None, mtf=None):
-    """How the market is behaving, in everyday words."""
+def _candles(n):
+    return f"{n} candle{'s' if n != 1 else ''}"
+
+
+def _t(lang, en, ur):
+    """Pick the English or the Urdu wording of one sentence."""
+    return ur if lang == "ur" else en
+
+
+def market_now(st, price, reg=None, mtf=None, lang="en"):
+    """How the market is behaving, in everyday words (describes only - never says buy / sell / wait)."""
     trend = st["trend"]
-    L = [{"UP": "🟢 GOING UP - buyers are stronger (each high and low is higher than before).",
-          "DOWN": "🔴 GOING DOWN - sellers are stronger (each high and low is lower than before)."}.get(
-              trend, "🟡 SIDEWAYS - no clear winner between buyers and sellers.")]
+    L = [{"UP": _t(lang, "🟢 GOING UP - buyers are stronger (each high and low is higher than before).",
+                   "🟢 اوپر جا رہی ہے - خریدار مضبوط ہیں (ہر نیا اونچا اور نیچا پہلے سے بلند ہے)۔"),
+          "DOWN": _t(lang, "🔴 GOING DOWN - sellers are stronger (each high and low is lower than before).",
+                     "🔴 نیچے جا رہی ہے - بیچنے والے مضبوط ہیں (ہر نیا اونچا اور نیچا پہلے سے کم ہے)۔")}.get(
+              trend, _t(lang, "🟡 SIDEWAYS - no clear winner between buyers and sellers.",
+                        "🟡 سائیڈ ویز - خریداروں اور بیچنے والوں میں کوئی واضح فاتح نہیں۔"))]
     ev = st["events"][-1] if st["events"] else None
     if ev and ev["type"] == "CHoCH" and ev["bars_ago"] <= 15:
-        L.append(f"🔄 Early sign of a turn: price broke {ev['dir']}ward {ev['bars_ago']} candles ago. Not confirmed yet.")
+        up = ev["dir"] == "up"
+        L.append(_t(lang, f"🔄 Early sign of a turn: price broke {ev['dir']}ward {_candles(ev['bars_ago'])} ago. Not confirmed yet.",
+                    f"🔄 رخ بدلنے کی ابتدائی علامت: قیمت {ev['bars_ago']} کینڈل پہلے {'اوپر' if up else 'نیچے'} کی طرف ٹوٹی۔ ابھی تصدیق نہیں ہوئی۔"))
     if mtf:
-        L.append({"BULLISH": "Bigger picture: mostly UP.", "BEARISH": "Bigger picture: mostly DOWN."}.get(
-            mtf["label"], "Bigger picture: mixed (timeframes disagree)."))
+        L.append({"BULLISH": _t(lang, "Bigger picture: mostly UP.", "بڑی تصویر: زیادہ تر اوپر۔"),
+                  "BEARISH": _t(lang, "Bigger picture: mostly DOWN.", "بڑی تصویر: زیادہ تر نیچے۔")}.get(
+            mtf["label"], _t(lang, "Bigger picture: mixed (timeframes disagree).", "بڑی تصویر: ملی جلی (ٹائم فریم متفق نہیں)۔")))
     if reg:
         if reg["name"].startswith("SQUEEZE"):
-            L.append("Price is very quiet - a big move may be coming.")
+            L.append(_t(lang, "Price is very quiet - a big move may be coming.", "قیمت بہت پرسکون ہے - بڑی حرکت آ سکتی ہے۔"))
         elif reg["name"].startswith("VOLATILE"):
-            L.append("Price is swinging hard - risk is high.")
+            L.append(_t(lang, "Price is swinging hard - risk is high.", "قیمت بہت تیزی سے ہل رہی ہے - خطرہ زیادہ ہے۔"))
     return L
 
 
 def next_lines(price, st, pools, plan=None):
-    """'If price does this -> that' scenarios."""
+    """'If price does this -> that' scenarios. Without a plan these only describe the chart."""
     L = ["🔮 WHAT CAN HAPPEN NEXT"]
-    if plan:
-        long = plan["side"] == "LONG"
-        z, t1 = plan["zone"], plan["targets"][0]["price"]
-        if plan["status"] != "live":
-            L.append(f"✅ Price comes to {fmt_p(z['bottom'])} - {fmt_p(z['top'])} and turns {'up' if long else 'down'} → enter the trade.")
-            L.append(f"⏭ Price runs to {fmt_p(t1)} without coming back → you missed it, do not chase.")
-        else:
-            L.append(f"✅ A candle closes {'up' if long else 'down'} from here → enter. First goal {fmt_p(t1)}.")
-        L.append(f"❌ A candle closes {'below' if long else 'above'} {fmt_p(plan['stop'])} → idea is wrong, get out.")
+    if plan:                                   # only the Sheet passes a plan
+        long = plan["dir"] > 0
+        z_txt, t1 = plan.get("zone_txt"), plan["tp1"]
+        L.append(f"✅ A candle closes {'up' if long else 'down'} from here and holds → the idea is working. First goal {fmt_p(t1)}.")
+        L.append(f"❌ A candle closes {'below' if long else 'above'} {fmt_p(plan['stop'])} → the idea is wrong, get out.")
         return L
     sup, res = nearest_levels(price, st, pools)
     L.append(f"⬆️ Candle closes above {fmt_p(res)} → buyers take control, price can go higher." if res is not None
-             else "⬆️ No clear ceiling above - wait for a new high to form.")
+             else "⬆️ No clear ceiling above - a new high has to form first.")
     L.append(f"⬇️ Candle closes below {fmt_p(sup)} → sellers take control, price can go lower." if sup is not None
-             else "⬇️ No clear floor below - wait for a new low to form.")
+             else "⬇️ No clear floor below - a new low has to form first.")
     if sup is not None and res is not None:
-        L.append(f"↔️ Price stays between {fmt_p(sup)} and {fmt_p(res)} → sideways, be patient.")
+        L.append(f"↔️ Price stays between {fmt_p(sup)} and {fmt_p(res)} → sideways movement.")
     return L
 
 
-def action_lines(wd, header="👉 WHAT YOU SHOULD DO"):
-    L = [header]
-    plan, side = wd["plan"], wd["side"]
-    if plan:
-        z, long = plan["zone"], side == "LONG"
-        conf = {"A": "HIGH 🟩🟩🟩", "B": "MEDIUM 🟨🟨⬜", "C": "LOW 🟧⬜⬜"}.get(wd["quality"], "")
-        word = "BUY" if long else "SELL (short)"
-        if plan["status"] == "live":
-            L.append(f"{'🟢' if long else '🔴'} {word} AREA REACHED - wait for one candle to close {'up' if long else 'down'}, then enter.")
-        else:
-            L.append(f"⏳ DO NOT {'BUY' if long else 'SELL'} YET - wait for price to {'drop' if long else 'rise'} to the entry area, then {word}.")
-        if wd["quality"] == "C":
-            L.append("This is a weak idea: use a small amount, or skip it.")
-        L.append(f"Confidence: {conf}")
-        L += ["", "📍 YOUR LEVELS",
-              f"Entry area: {fmt_p(z['bottom'])} - {fmt_p(z['top'])}",
-              f"Entry price: about {fmt_p(plan['entry'])}",
-              f"Stop loss: {fmt_p(plan['stop'])} (risk {plan['risk_pct']:.2f}%)"]
-        for i, t in enumerate(plan["targets"], 1):
-            move = abs(t["price"] - plan["entry"]) / plan["entry"] * 100
-            L.append(f"Target {i}: {fmt_p(t['price'])} (+{move:.1f}% profit, {t['rr']:.1f}x your risk)")
-        L.append("At target 1: take half the profit and move stop loss to your entry price.")
-        L.append(f"Trade size: /size {fmt_p(plan['entry']).replace(',', '')} {fmt_p(plan['stop']).replace(',', '')} 1")
-    else:
-        L.append("✋ WAIT - do not buy or sell now.")
-    if wd["why"]:
-        L += ["", "❓ WHY"] + [f"• {w}" for w in wd["why"][:3]]
-    if wd["cautions"]:
-        L += ["", "⚠️ BE CAREFUL"] + [f"• {c}" for c in wd["cautions"][:3]]
-    return L
+
 
 
 # ---- short "in plain words" + "what to do" for the single-topic reports ----
 
-def plain_structure(st, price):
+def plain_structure(st, price, lang="en"):
+    """(what it shows, what it means). Pro Data pages EXPLAIN - the buy / sell / wait call lives on the Sheet only."""
     trend, prot = st["trend"], st.get("protected")
     ev = st["events"][-1] if st["events"] else None
     turning = bool(ev and ev["type"] == "CHoCH" and ev["bars_ago"] <= 15)
     level = fmt_p(prot["price"]) if prot else None
     if turning:
         up = ev["dir"] == "up"
-        do = [f"Do not {'sell' if up else 'buy'} into this turn. Wait for a small {'dip' if up else 'bounce'} that holds, then think about {'buying' if up else 'selling'}."]
+        mean = [_t(lang, f"The old {'down' if up else 'up'} trend just lost its grip. A turn is only trusted after a small {'dip' if up else 'bounce'} holds.",
+                   f"پرانا {'نیچے' if up else 'اوپر'} کا رجحان کمزور پڑ گیا ہے۔ رخ بدلنے پر تب بھروسا ہوتا ہے جب ایک چھوٹی {'گراوٹ' if up else 'اچھال'} قائم رہے۔")]
     elif trend == "UP":
-        do = ["Look to BUY when price dips. Do not chase a big green candle."]
+        mean = [_t(lang, "Buyers keep winning: dips have been bought each time.", "خریدار جیت رہے ہیں: ہر گراوٹ پر خریداری آئی ہے۔")]
         if level:
-            do.append(f"If a candle closes below {level}, the up trend is broken - stop buying.")
+            mean.append(_t(lang, f"If a candle closes below {level}, this up trend is broken.", f"اگر کوئی کینڈل {level} سے نیچے بند ہو تو یہ اوپر کا رجحان ٹوٹ جاتا ہے۔"))
     elif trend == "DOWN":
-        do = ["Do not buy yet. If you short, sell on small bounces."]
+        mean = [_t(lang, "Sellers keep winning: bounces have been sold each time.", "بیچنے والے جیت رہے ہیں: ہر اچھال پر فروخت آئی ہے۔")]
         if level:
-            do.append(f"If a candle closes above {level}, the down trend is broken.")
+            mean.append(_t(lang, f"If a candle closes above {level}, this down trend is broken.", f"اگر کوئی کینڈل {level} سے اوپر بند ہو تو یہ نیچے کا رجحان ٹوٹ جاتا ہے۔"))
     else:
-        do = ["WAIT. Trade only after price clearly breaks out of this range."]
-    return [], do
+        mean = [_t(lang, "Price is moving inside a range. A trend starts only when it closes clearly outside the range.",
+                   "قیمت ایک دائرے کے اندر گھوم رہی ہے۔ رجحان تب شروع ہوتا ہے جب وہ دائرے سے باہر واضح طور پر بند ہو۔")]
+    return [], mean
 
 
-def plain_liquidity(price, pools, br, hunts):
+def plain_liquidity(price, pools, br, hunts, lang="en"):
+    say = [_t(lang, "Many traders place stop-losses just above highs and below lows. Price often goes there first.",
+              "بہت سے ٹریڈر اپنے اسٹاپ لاس اونچائیوں کے اوپر اور نچلائیوں کے نیچے رکھتے ہیں۔ قیمت اکثر پہلے وہیں جاتی ہے۔")]
     if hunts:
         h = hunts[0]
         up = h["direction"] == "bullish"
-        do = [f"Stop-losses were just taken at {fmt_p(h['level'])} and price turned {'up' if up else 'down'}. "
-              f"You can look to {'buy' if up else 'sell'} if price tests that level again and holds."]
+        mean = [_t(lang, f"Stop-losses were just taken at {fmt_p(h['level'])} and price turned {'up' if up else 'down'}. "
+                         "A stop hunt like this often marks the end of that push.",
+                   f"{fmt_p(h['level'])} پر اسٹاپ لاس لے لیے گئے اور قیمت {'اوپر' if up else 'نیچے'} پلٹ گئی۔ ایسا اسٹاپ ہنٹ اکثر اس زور کا اختتام ہوتا ہے۔")]
     elif br:
         b = br[0]
         if b["kind"] == "GENUINE BREAKOUT":
-            do = [f"Price really broke {fmt_p(b['level'])}. Do not trade against it; wait for a retest that holds."]
+            mean = [_t(lang, f"Price really broke {fmt_p(b['level'])} and held. This is a true breakout, not a trap.",
+                       f"قیمت نے {fmt_p(b['level'])} واقعی توڑا اور وہیں ٹکی رہی۔ یہ سچا بریک آؤٹ ہے، جال نہیں۔")]
         elif b["kind"] in ("SWEEP", "FAKE BREAKOUT"):
-            do = [f"The break of {fmt_p(b['level'])} failed. Follow the rejection, not the break."]
+            mean = [_t(lang, f"The break of {fmt_p(b['level'])} failed and price came back. The rejection matters more than the break.",
+                       f"{fmt_p(b['level'])} کا بریک ناکام ہوا اور قیمت واپس آ گئی۔ بریک سے زیادہ اہم یہ رد ہونا ہے۔")]
         else:
-            do = [f"{fmt_p(b['level'])} was just broken. Wait for the next candle to close."]
+            mean = [_t(lang, f"{fmt_p(b['level'])} was just broken. The next candle close shows if it holds.",
+                       f"{fmt_p(b['level'])} ابھی ٹوٹا ہے۔ اگلی کینڈل کا بند ہونا بتائے گا کہ یہ قائم رہتا ہے یا نہیں۔")]
     else:
-        do = ["Wait until price reaches a level below and clearly bounces off it."]
-    do.append("Do not put your stop loss exactly on an obvious high or low - give it some space.")
-    return ["Many traders place stop-losses just above highs and below lows. Price often goes there first."], do
+        mean = [_t(lang, "No fresh liquidity grab. The levels below are where stops are likely sitting.",
+                   "کوئی تازہ لیکویڈیٹی گرب نہیں ہوا۔ نیچے دیے گئے لیول وہ جگہیں ہیں جہاں اسٹاپ لاس ہونے کا امکان ہے۔")]
+    mean.append(_t(lang, "Stop-losses placed exactly on an obvious high or low are easy targets.",
+                   "کسی واضح اونچائی یا نچلائی پر عین رکھے گئے اسٹاپ لاس آسان نشانہ بنتے ہیں۔"))
+    return say, mean
 
 
-def plain_smc(price, pdi, conf):
+def plain_smc(price, pdi, conf, lang="en"):
     if not pdi:
-        return ["Not enough data yet to say if price is cheap or expensive."], ["Wait."]
+        return [_t(lang, "Not enough data yet to say if price is cheap or expensive.", "ابھی اتنا ڈیٹا نہیں کہ بتایا جا سکے قیمت سستی ہے یا مہنگی۔")], []
     if pdi.get("outside"):
-        return [f"Price has broken {pdi['outside']} its recent range."], ["Wait for a new range to form."]
+        o = pdi["outside"]
+        return [_t(lang, f"Price has broken {o} its recent range.", f"قیمت اپنے حالیہ دائرے سے {'اوپر' if o == 'above' else 'نیچے'} نکل چکی ہے۔")], \
+               [_t(lang, "Cheap / expensive does not apply until a new range forms.", "نیا دائرہ بننے تک سستی/مہنگی کا حساب لاگو نہیں ہوتا۔")]
     cheap = pdi["zone"] == "DISCOUNT"
-    return [f"Price is {'CHEAP' if cheap else 'EXPENSIVE'} right now compared with its recent range "
-            f"({pdi['pos'] * 100:.0f}% from the bottom)."], []
+    say = [_t(lang, f"Price is {'CHEAP' if cheap else 'EXPENSIVE'} right now compared with its recent range ({pdi['pos'] * 100:.0f}% from the bottom).",
+              f"قیمت اپنے حالیہ دائرے کے مقابلے میں اس وقت {'سستی' if cheap else 'مہنگی'} ہے (نچلی حد سے {pdi['pos'] * 100:.0f}% اوپر)۔")]
+    mean = [_t(lang, "Big players tend to buy in the cheap half and sell in the expensive half of a range.",
+               "بڑے کھلاڑی عموماً دائرے کے سستے حصے میں خریدتے اور مہنگے حصے میں بیچتے ہیں۔")]
+    return say, mean
 
 
-def plain_flow(cvd, vp, ae, book):
+def plain_flow(cvd, vp, ae, book, lang="en"):
     r = cvd["delta_ratio10"]
-    say = ["Right now " + ("BUYERS are more active." if r > 0.1 else "SELLERS are more active." if r < -0.1 else
-                           "buying and selling are about equal.") + ("" if cvd["real"] else " (estimated)")]
+    est = "" if cvd["real"] else _t(lang, " (estimated)", " (اندازہ)")
+    say = [_t(lang, "Right now " + ("BUYERS are more active." if r > 0.1 else "SELLERS are more active." if r < -0.1 else
+                                   "buying and selling are about equal.") + est,
+              "اس وقت " + ("خریدار زیادہ سرگرم ہیں۔" if r > 0.1 else "بیچنے والے زیادہ سرگرم ہیں۔" if r < -0.1 else
+                           "خرید اور فروخت تقریباً برابر ہے۔") + est)]
     if vp:
         where = "above" if vp["price"] > vp["vah"] else "below" if vp["price"] < vp["val"] else "inside"
-        say.append(f"Price is {where} the busiest trading area ({fmt_p(vp['val'])} - {fmt_p(vp['vah'])}).")
-    do = []
+        wur = {"above": "اوپر", "below": "نیچے", "inside": "اندر"}[where]
+        say.append(_t(lang, f"Price is {where} the busiest trading area ({fmt_p(vp['val'])} - {fmt_p(vp['vah'])}).",
+                      f"قیمت سب سے مصروف ٹریڈنگ علاقے ({fmt_p(vp['val'])} - {fmt_p(vp['vah'])}) کے {wur} ہے۔"))
+    mean = []
     if cvd["divergence"] == "bearish":
-        do.append("Price rose but buying is weak: do not buy more, protect your profit.")
+        mean.append(_t(lang, "Price rose but buying is weak - the rise may be running out of fuel.", "قیمت بڑھی مگر خریداری کمزور ہے - یہ اضافہ تھک سکتا ہے۔"))
     elif cvd["divergence"] == "bullish":
-        do.append("Price fell but selling is weak: do not sell more, a bounce can come.")
+        mean.append(_t(lang, "Price fell but selling is weak - the fall may be running out of fuel.", "قیمت گری مگر فروخت کمزور ہے - یہ گراوٹ تھک سکتی ہے۔"))
     elif vp and vp["price"] > vp["vah"] and r > 0.1:
-        do.append(f"Buyers are in control: buy on a dip toward {fmt_p(vp['vah'])}.")
+        mean.append(_t(lang, f"Buyers are in control above the busy area; {fmt_p(vp['vah'])} is the level to watch if price dips back.",
+                       f"مصروف علاقے کے اوپر خریدار قابو میں ہیں؛ اگر قیمت واپس آئے تو {fmt_p(vp['vah'])} دیکھنے والا لیول ہے۔"))
     elif vp and vp["price"] < vp["val"] and r < -0.1:
-        do.append(f"Sellers are in control: do not buy now. Short sellers can sell a bounce toward {fmt_p(vp['val'])}.")
+        mean.append(_t(lang, f"Sellers are in control below the busy area; {fmt_p(vp['val'])} is the level to watch if price bounces.",
+                       f"مصروف علاقے کے نیچے بیچنے والے قابو میں ہیں؛ اگر قیمت اچھلے تو {fmt_p(vp['val'])} دیکھنے والا لیول ہے۔"))
     elif vp and vp["val"] <= vp["price"] <= vp["vah"]:
-        do.append(f"Normal trading area: only act near the edges ({fmt_p(vp['val'])} or {fmt_p(vp['vah'])}), or wait.")
+        mean.append(_t(lang, f"Price is in its normal trading area; the edges ({fmt_p(vp['val'])} and {fmt_p(vp['vah'])}) are where reactions usually happen.",
+                       f"قیمت اپنے معمول کے ٹریڈنگ علاقے میں ہے؛ کناروں ({fmt_p(vp['val'])} اور {fmt_p(vp['vah'])}) پر ردعمل عموماً ہوتا ہے۔"))
     recent = sorted(ae, key=lambda e: e["bars_ago"])
     if recent and recent[0]["bars_ago"] <= 5:
-        do.append("The latest big move met strong resistance or is getting tired: do not chase it.")
+        mean.append(_t(lang, "The latest big move met strong resistance or is getting tired.", "تازہ بڑی حرکت کو سخت مزاحمت ملی ہے یا وہ تھک رہی ہے۔"))
     if book and book["spread_bps"] > 5:
-        do.append("Few orders in the market: use a LIMIT order, not a market order.")
-    return say, do or ["No clear signal from buying and selling. Wait."]
+        mean.append(_t(lang, "Few orders in the book: market orders will cost extra; limit orders cost less.", "آرڈر بک میں آرڈر کم ہیں: مارکیٹ آرڈر مہنگا پڑے گا، لمٹ آرڈر سستا۔"))
+    return say, mean or [_t(lang, "No clear signal from buying and selling pressure.", "خرید و فروخت کے دباؤ سے کوئی واضح اشارہ نہیں مل رہا۔")]
 
 
-def plain_perp(combo, funding, pc, oc):
+def plain_perp(combo, funding, pc, oc, lang="en"):
     v = combo["verdict"]
     if v.startswith("🟢"):
-        say, do = "🟢 New money is coming in to BUY, and it is not overcrowded.", "Buying dips is reasonable. Do not chase."
+        say, mean = _t(lang, "🟢 New money is coming in to BUY, and it is not overcrowded.", "🟢 نیا پیسہ خریدنے آ رہا ہے اور بھیڑ زیادہ نہیں۔"), \
+            _t(lang, "A healthy sign: the move is backed by new positions, not by panic.", "یہ صحت مند علامت ہے: حرکت کے پیچھے نئی پوزیشنیں ہیں، گھبراہٹ نہیں۔")
     elif v.startswith("🔴"):
-        say, do = "🔴 New money is coming in to SELL.", "Do not buy now. Short sellers can sell a bounce."
+        say, mean = _t(lang, "🔴 New money is coming in to SELL.", "🔴 نیا پیسہ بیچنے آ رہا ہے۔"), \
+            _t(lang, "Bearish pressure is building with fresh positions.", "نئی پوزیشنوں کے ساتھ مندی کا دباؤ بڑھ رہا ہے۔")
     elif "CROWDED LONG" in v:
-        say, do = "⚠️ Too many traders are buying. A sudden drop can happen.", "Do not open new buys. If you hold, protect your profit."
+        say, mean = _t(lang, "⚠️ Too many traders are buying. A sudden drop can happen.", "⚠️ بہت زیادہ ٹریڈر خرید رہے ہیں۔ اچانک گراوٹ آ سکتی ہے۔"), \
+            _t(lang, "When one side is this crowded, a small push the other way can force many of them out.", "جب ایک طرف اتنی بھیڑ ہو تو دوسری طرف کا چھوٹا دھکا بہتوں کو نکلنے پر مجبور کر دیتا ہے۔")
     elif "CROWDED SHORT" in v:
-        say, do = "⚠️ Too many traders are selling. A sudden jump up can happen.", "Do not open new shorts. If you are short, protect your profit."
+        say, mean = _t(lang, "⚠️ Too many traders are selling. A sudden jump up can happen.", "⚠️ بہت زیادہ ٹریڈر بیچ رہے ہیں۔ اچانک اچھال آ سکتا ہے۔"), \
+            _t(lang, "When one side is this crowded, a small push the other way can force many of them out.", "جب ایک طرف اتنی بھیڑ ہو تو دوسری طرف کا چھوٹا دھکا بہتوں کو نکلنے پر مجبور کر دیتا ہے۔")
     elif v.startswith("🟠"):
         up = "Bullish" in v
-        say = f"🟠 Market leans {'UP' if up else 'DOWN'} but is getting crowded."
-        do = "Do not chase. Take profit earlier."
+        say = _t(lang, f"🟠 Market leans {'UP' if up else 'DOWN'} but is getting crowded.", f"🟠 مارکیٹ {'اوپر' if up else 'نیچے'} کی طرف جھکی ہے مگر بھیڑ بڑھ رہی ہے۔")
+        mean = _t(lang, "Crowded moves often pause or reverse sooner than expected.", "بھیڑ والی حرکتیں اکثر توقع سے پہلے رک یا پلٹ جاتی ہیں۔")
     else:
-        say, do = "⚪ Futures traders show no clear direction.", "Do not decide from this page. Check 🧠 Sheet."
-    out = [do]
+        say, mean = _t(lang, "⚪ Futures traders show no clear direction.", "⚪ فیوچرز ٹریڈر کوئی واضح سمت نہیں دکھا رہے۔"), \
+            _t(lang, "This page alone does not give a view. The Sheet combines everything.", "یہ صفحہ اکیلا کوئی رائے نہیں دیتا۔ شیٹ سب کچھ ملا کر نتیجہ دیتی ہے۔")
+    out = [mean]
     if any("cascade" in f.lower() or "squeeze" in f.lower() for f in combo["flags"]):
-        out.append("Forced closing of trades may be happening: wait until the market calms down.")
+        out.append(_t(lang, "Forced closing of trades may be happening - prices can jump around until it calms down.",
+                      "ہو سکتا ہے ٹریڈ زبردستی بند ہو رہے ہوں - جب تک صورتحال پرسکون نہ ہو قیمت اچھل کود کر سکتی ہے۔"))
     return [say], out
 
 
-def plain_mtf(m, reg):
+def plain_mtf(m, reg, lang="en"):
     nar = m["narrative"]
-    say = {"BULLISH": "🟢 Most timeframes are going UP.", "BEARISH": "🔴 Most timeframes are going DOWN."}.get(
-        m["label"], "🟡 Timeframes do not agree.")
+    say = {"BULLISH": _t(lang, "🟢 Most timeframes are going UP.", "🟢 زیادہ تر ٹائم فریم اوپر جا رہے ہیں۔"),
+           "BEARISH": _t(lang, "🔴 Most timeframes are going DOWN.", "🔴 زیادہ تر ٹائم فریم نیچے جا رہے ہیں۔")}.get(
+        m["label"], _t(lang, "🟡 Timeframes do not agree.", "🟡 ٹائم فریم آپس میں متفق نہیں۔"))
     if nar.startswith("ALIGNED"):
-        do = ["Trade only in the same direction as the trend, after a small pullback."]
+        mean = [_t(lang, "Short and long charts point the same way - the cleanest situation.", "چھوٹے اور بڑے چارٹ ایک ہی سمت میں ہیں - یہ سب سے صاف صورتحال ہے۔")]
     elif nar.startswith("COUNTER"):
-        do = ["The short-term move is against the big trend. Best to wait."]
+        mean = [_t(lang, "The short-term move is against the big trend, so it is more likely a pullback than a new trend.",
+                   "مختصر مدت کی حرکت بڑے رجحان کے خلاف ہے، اس لیے یہ نئے رجحان سے زیادہ ایک وقتی واپسی لگتی ہے۔")]
     else:
-        do = ["Wait until the short-term chart agrees with the big chart."]
-    return [say], do
+        mean = [_t(lang, "The short-term chart has not decided yet; the big chart sets the direction.", "مختصر مدت کے چارٹ نے ابھی فیصلہ نہیں کیا؛ سمت بڑا چارٹ طے کرتا ہے۔")]
+    return [say], mean
+
+
+
+# ============================================================
+# 8b. ONE FINAL VERDICT  (reports, chart analysis, coin cards and the Pro Sheet all show THIS object)
+# ============================================================
+
+TF_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+VALID_BARS = {"5m": 6, "15m": 4, "30m": 4, "1h": 4, "4h": 3, "1d": 2, "1w": 2}   # how many candles a verdict stays fresh
+AGREEMENT_NOTE = "how strongly our checks point the same way - NOT the chance of winning"
+ACTION_UR = {"BUY": "🟢 خریداری کا موقع (BUY)", "SELL": "🔴 فروخت کا موقع (SELL)",
+             "WAIT": "🟡 ابھی رکیں (WAIT)", "NO TRADE": "⛔ ٹریڈ نہ کریں (NO TRADE)"}
+ACTION_ICON = {"BUY": "🟢", "SELL": "🔴", "WAIT": "🟡", "NO TRADE": "⛔"}
+
+
+def verdict_valid_until(now, tf, bars=None):
+    """A verdict is a statement about the CLOSED candles. It stays fresh for a few candles after the next close."""
+    sec = TF_SECONDS.get(tf, 3600)
+    n = VALID_BARS.get(tf, 4) if bars is None else bars
+    return (int(now) // sec + 1) * sec + (n - 1) * sec
+
+
+def agreement_bar(n):
+    k = max(0, min(5, int(round((n or 0) / 20))))
+    return "▰" * k + "▱" * (5 - k)
+
+
+def _fmt_utc(ts):
+    return time.strftime("%d %b %H:%M UTC", time.gmtime(ts))
+
+
+def _norm_card_plan(p):
+    if not p:
+        return None
+    return {"dir": p["dir"], "entry": p["entry"], "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"],
+            "rr1": p.get("rr1"), "rr2": p.get("rr2"), "stop_pct": p.get("stop_pct"), "source": "indicators"}
+
+
+def _norm_struct_plan(wd):
+    p = (wd or {}).get("plan")
+    if not p:
+        return None
+    t = p["targets"]
+    return {"dir": 1 if p["side"] == "LONG" else -1, "entry": p["entry"], "stop": p["stop"], "tp1": t[0]["price"],
+            "tp2": t[1]["price"], "rr1": t[0]["rr"], "rr2": t[1]["rr"], "stop_pct": p["risk_pct"], "source": "structure",
+            "zone_txt": f"{fmt_p(p['zone']['bottom'])} - {fmt_p(p['zone']['top'])}"}
+
+
+def structure_view(df, dfs=None):
+    """Smart-money read of CLOSED candles (+ optional {tf: df} for the multi-timeframe part).
+    Uses only candle data, so every surface that calls it with the same candles gets the same answer."""
+    d = prep(df)
+    if len(d) < 40:
+        return None
+    st = structure_state(d)
+    price = float(d["close"].iloc[-1])
+    pools = liquidity_pools(d)
+    br = classify_breaks(d, pools)
+    hunts = stop_hunts(d, br)
+    obs, fvgs, pdi = order_blocks(d, st), fair_value_gaps(d), premium_discount(d, st)
+    conf = smc_confluence(price, st, pools, br, obs, fvgs, pdi)
+    cvd, vp, ae = cvd_analysis(d), volume_profile(d), absorption_exhaustion(d)
+    reg, at = market_regime(d, st), atr_stats(d)
+    m = None
+    if dfs:
+        good = {k: v for k, v in dfs.items() if v is not None and len(v) >= 30}
+        if good:
+            m = mtf_alignment(good)
+    wd = what_to_do(price, st, pools, br, hunts, obs, fvgs, pdi, conf, m, None, reg, at, cvd, vp)
+    strength = max(wd["points"].values()) if wd.get("points") else 0
+    # direction of the structure read, even when no entry zone is nearby (the zone only matters for a stand-alone plan)
+    pts = wd["points"]
+    edge = pts["LONG"] - pts["SHORT"]
+    side = "BUY" if (edge >= 1 and pts["LONG"] >= 3) else "SELL" if (edge <= -1 and pts["SHORT"] >= 3) else None
+    return {"wd": wd, "st": st, "pools": pools, "br": br, "hunts": hunts, "obs": obs, "fvgs": fvgs, "pdi": pdi,
+            "conf": conf, "cvd": cvd, "vp": vp, "ae": ae, "reg": reg, "at": at, "mtf": m, "price": price,
+            "side": side or "WAIT", "agreement": int(max(0, min(100, strength * 10)))}
+
+
+def merge_verdict(card, view, tf, now=None, mode="spot", coin="", event=None):
+    """THE decision. card = result of the indicator engine (bot.card_decide), view = structure_view().
+    A BUY / SELL is issued only when BOTH agree; safety blockers always win; anything else is WAIT."""
+    now = time.time() if now is None else now
+    v = {"coin": coin, "tf": tf, "mode": mode, "created": now, "valid_until": verdict_valid_until(now, tf),
+         "action": "WAIT", "agreement": 0, "reasons": [], "against": [], "needs": [], "blockers": [], "plan": None,
+         "sources": {"indicators": card["action"] if card else None, "structure": view["side"] if view else None},
+         "score": card.get("score") if card else None}
+    ca, sa = v["sources"]["indicators"], v["sources"]["structure"]
+    if card and card.get("blockers"):
+        v["action"], v["blockers"] = "NO TRADE", list(card["blockers"])
+    elif card is None and view is None:
+        v["needs"].append("not enough candle data to judge this market")
+    elif card is not None and view is not None:
+        if ca == "NO TRADE":
+            v["action"] = "NO TRADE"
+            v["blockers"] = ["the safety checks (volume, spread, news) did not pass"]
+        elif ca in ("BUY", "SELL") and sa == ca:
+            v["action"] = ca
+        elif ca in ("BUY", "SELL") and sa in ("BUY", "SELL"):
+            v["needs"].append(f"indicators say {ca} but market structure says {sa} - they disagree")
+        elif ca in ("BUY", "SELL"):
+            v["needs"].append(f"indicators say {ca}, but market structure has not confirmed it yet")
+            v["needs"] += view["wd"].get("wait_for", [])[:2]
+        elif sa in ("BUY", "SELL"):
+            v["needs"].append(f"market structure leans {sa}, but the indicators have not confirmed it yet")
+            v["needs"] += (card.get("needs") or [])[:2]
+        else:
+            v["needs"] += (card.get("needs") or [])[:2] + view["wd"].get("wait_for", [])[:1]
+    elif card is not None:
+        v["action"] = ca if ca in ("BUY", "SELL", "NO TRADE") else "WAIT"
+        v["needs"] += card.get("needs") or []
+        v["blockers"] += card.get("blockers") or []
+        v["note"] = "indicators only (structure data unavailable)"
+    else:
+        v["action"] = sa if sa in ("BUY", "SELL") else "WAIT"
+        v["needs"] += view["wd"].get("wait_for", [])
+        v["note"] = "market structure only (indicator data unavailable)"
+
+    act = v["action"]
+    wd = view["wd"] if view else {}
+    if act in ("BUY", "SELL"):
+        mine = ("pro" if act == "BUY" else "con", "con" if act == "BUY" else "pro")
+        v["reasons"] = ((card or {}).get(mine[0]) or [])[:3] + (wd.get("why") or [])[:2]
+        v["against"] = ((card or {}).get(mine[1]) or [])[:2] + (wd.get("cautions") or [])[:2]
+        parts = [x for x in ((card or {}).get("confidence"), view["agreement"] if view else None) if x is not None]
+        v["agreement"] = int(round(sum(parts) / len(parts))) if parts else 0
+        v["plan"] = _norm_card_plan((card or {}).get("plan")) or (_norm_struct_plan(wd) if view and wd.get("side") else None)
+        if v["plan"] and v["plan"]["dir"] != (1 if act == "BUY" else -1):
+            v["plan"] = None
+    elif act == "WAIT":
+        v["against"] = (wd.get("cautions") or [])[:2]
+    if event and event[1] is not None and event[1] > 0:
+        v["valid_until"] = min(v["valid_until"], now + event[1] * 60)
+        v["event"] = event[0]
+    v["valid_until"] = max(v["valid_until"], now + 60)
+    return v
+
+
+def verdict_from_structure(view, tf, coin="", now=None):
+    """Stand-alone verdict when only candles are available (tests, offline use)."""
+    return merge_verdict(None, view, tf, now=now, coin=coin)
+
+
+def verdict_headline(v, fmt_time=None, lang="en"):
+    fmt = fmt_time or _fmt_utc
+    if lang == "ur":
+        return f"{ACTION_UR[v['action']]} · {v['tf']} چارٹ · {fmt(v['valid_until'])} تک درست"
+    return f"{ACTION_ICON[v['action']]} {v['action']} · {v['tf']} chart · valid until {fmt(v['valid_until'])}"
+
+
+def verdict_lines(v, fmt_time=None, lang="en", now=None, with_plan=True):
+    """The verdict block (plain text). Shown identically on every surface."""
+    fmt = fmt_time or _fmt_utc
+    now = time.time() if now is None else now
+    act = v["action"]
+    mins = max(0, int((v["valid_until"] - now) / 60))
+    left = f"{mins // 60}h {mins % 60:02d}m" if mins >= 60 else f"{mins}m"
+    if lang == "ur":
+        L = [f"🧭 حتمی فیصلہ: {ACTION_UR[act]}", f"چارٹ ٹائم فریم: {v['tf']}",
+             f"درست رہنے کا وقت: {fmt(v['valid_until'])} تک (تقریباً {left})۔ اس کے بعد دوبارہ دیکھیں۔"]
+        if act in ("BUY", "SELL"):
+            L.append(f"سگنل اتفاق: {v['agreement']}/100 {agreement_bar(v['agreement'])} - یہ بتاتا ہے ہمارے چیک کتنے متفق ہیں، جیتنے کا امکان نہیں۔")
+        elif act == "WAIT":
+            L.append("ہمارے چیک ابھی ایک سمت میں متفق نہیں۔")
+        else:
+            L.append("حفاظتی چیک پورے نہیں ہوئے۔")
+        if v.get("plan") and with_plan and act in ("BUY", "SELL"):
+            p = v["plan"]
+            L += [f"داخلہ: {fmt_p(p['entry'])} | اسٹاپ لاس: {fmt_p(p['stop'])} | ہدف 1: {fmt_p(p['tp1'])} | ہدف 2: {fmt_p(p['tp2'])}"]
+        return L
+
+    L = [f"🧭 FINAL VERDICT: {ACTION_ICON[act]} {act}", f"Chart timeframe: {v['tf']}",
+         f"Valid until: {fmt(v['valid_until'])} (about {left} from now). After that, check again."]
+    if v.get("event"):
+        L.append(f"(Shortened because of: {v['event']})")
+    if act in ("BUY", "SELL"):
+        L.append(f"Signal agreement: {v['agreement']}/100 {agreement_bar(v['agreement'])} - {AGREEMENT_NOTE}.")
+    elif act == "WAIT":
+        L.append("Signal agreement: none yet - our checks do not point the same way.")
+    s = v["sources"]
+    if s.get("indicators") or s.get("structure"):
+        L.append(f"Checks: indicators → {s.get('indicators') or 'n/a'} | chart structure → {s.get('structure') or 'n/a'}")
+    if v.get("note"):
+        L.append(f"Note: {v['note']}.")
+    if act in ("BUY", "SELL"):
+        if v["reasons"]:
+            L += ["", "Why:"] + [f"• {x}" for x in v["reasons"][:4]]
+        if v["against"]:
+            L += ["", "Be careful:"] + [f"• {x}" for x in v["against"][:3]]
+        if with_plan:
+            p = v.get("plan")
+            if p:
+                long = p["dir"] > 0
+                L += ["", "📍 LEVELS"]
+                if p.get("zone_txt"):
+                    L.append(f"Entry area: {p['zone_txt']}")
+                L += [f"Entry price: about {fmt_p(p['entry'])}",
+                      f"Stop loss: {fmt_p(p['stop'])}" + (f" (risk {p['stop_pct']:.2f}%)" if p.get("stop_pct") else "")]
+                for i, key in ((1, "tp1"), (2, "tp2")):
+                    mv = abs(p[key] - p["entry"]) / p["entry"] * 100
+                    rr = p.get(f"rr{i}")
+                    L.append(f"Target {i}: {fmt_p(p[key])} (+{mv:.1f}% move" + (f", {rr:.1f}x your risk" if rr else "") + ")")
+                L.append("At target 1 take half the profit and move the stop to your entry price.")
+                L.append(f"Trade size: /size {fmt_p(p['entry']).replace(',', '')} {fmt_p(p['stop']).replace(',', '')} 1")
+            elif act == "SELL":
+                L.append("Spot mode has no short plan: SELL here means avoid buying and consider reducing what you hold.")
+    elif act == "WAIT":
+        if v["needs"]:
+            L += ["", "Still missing:"] + [f"• {x}" for x in v["needs"][:3]]
+    else:
+        if v["blockers"]:
+            L += ["", "Blocked by:"] + [f"• {x}" for x in v["blockers"][:3]]
+    return L
+
+
+# ---------- plain-words glossary: jargon is explained where it appears ----------
+
+GLOSS = {
+    "CVD": ("net buying minus selling pressure, added up over time", "خرید اور فروخت کے دباؤ کا مجموعی فرق"),
+    "OTE": ("the 62-79% pullback zone where big players often enter", "62-79% واپسی کا علاقہ جہاں بڑے کھلاڑی اکثر داخل ہوتے ہیں"),
+    "CHoCH": ("first break against the trend - an early warning of a turn", "رجحان کے خلاف پہلا ٹوٹنا - رخ بدلنے کی ابتدائی تنبیہ"),
+    "BOS": ("break of structure - the trend continues", "ساخت کا ٹوٹنا - رجحان جاری رہتا ہے"),
+    "FVG": ("a gap left by a very fast move that price often returns to", "بہت تیز حرکت سے بچا خلا جس پر قیمت اکثر واپس آتی ہے"),
+    "POC": ("the price with the most trading volume", "وہ قیمت جس پر سب سے زیادہ ٹریڈنگ ہوئی"),
+    "VWAP": ("the average price weighted by volume", "حجم کے حساب سے اوسط قیمت"),
+    "ATR": ("the normal size of one candle", "ایک کینڈل کا عام سائز"),
+    "ADX": ("how strong a trend is, 0-100", "رجحان کتنا مضبوط ہے، 0 سے 100"),
+    "RSI": ("a 0-100 momentum gauge; above 70 is stretched, below 30 is beaten down", "0 سے 100 کا رفتار پیمانہ؛ 70 سے اوپر کھنچا ہوا، 30 سے نیچے دبا ہوا"),
+    "OI": ("open interest - all futures positions still open", "اوپن انٹرسٹ - فیوچرز کی تمام کھلی پوزیشنیں"),
+    "SMC": ("smart-money concepts - reading where big players act", "اسمارٹ منی تصورات - بڑے کھلاڑیوں کے عمل کو پڑھنا"),
+    "EQH": ("equal highs - stops pile up above them", "برابر اونچائیاں - ان کے اوپر اسٹاپ جمع ہوتے ہیں"),
+    "EQL": ("equal lows - stops pile up below them", "برابر نچلائیاں - ان کے نیچے اسٹاپ جمع ہوتے ہیں"),
+    "MTF": ("multi-timeframe - several chart sizes together", "کئی ٹائم فریم ایک ساتھ"),
+    "R:R": ("reward compared with risk", "منافع بمقابلہ خطرہ"),
+    "order block": ("the last opposite candle before a big move - big orders sat there", "بڑی حرکت سے پہلے کی آخری الٹی کینڈل - وہاں بڑے آرڈر تھے"),
+    "stop hunt": ("a quick push to grab stop-losses, then a reversal", "اسٹاپ لاس اڑانے کی تیز حرکت، پھر پلٹ جانا"),
+    "inducement": ("a small trap level that tempts early entries", "ایک چھوٹا جال والا لیول جو جلد داخلے پر اکساتا ہے"),
+    "absorption": ("big volume but price barely moves - someone is soaking it up", "حجم زیادہ مگر قیمت نہیں ہلتی - کوئی اسے جذب کر رہا ہے"),
+    "exhaustion": ("a big move running out of fuel", "بڑی حرکت کا ایندھن ختم ہونا"),
+    "liquidity sweep": ("price pokes past a level to grab stops, then snaps back", "قیمت لیول سے آگے جا کر اسٹاپ لیتی ہے، پھر واپس آ جاتی ہے"),
+}
+_GLOSS_RX = {k: (re.compile(r"(?<![\w/-])" + re.escape(k) + r"(?![\w/-])") if k.isupper() or k in ("CHoCH", "R:R")
+                 else re.compile(r"(?<![\w/-])" + re.escape(k) + r"(?![\w/-])", re.I)) for k in GLOSS}
+
+
+def explain_terms(text, lang="en", skip_prefix="ℹ️", terms=None):
+    """Adds a short plain-words meaning after the FIRST use of each jargon word (lines starting with ℹ️ are left alone)."""
+    seen, out = set(), []
+    for line in text.split("\n"):
+        if line.startswith(skip_prefix):
+            out.append(line)
+            continue
+        for k, rx in _GLOSS_RX.items():
+            if k in seen or (terms is not None and k not in terms):
+                continue
+            for m in rx.finditer(line):
+                if line[m.end():m.end() + 2] in (" (", " =", " -") or line[max(0, m.start() - 1):m.start()] == "(":
+                    continue
+                gl = GLOSS[k][1 if lang == "ur" else 0]
+                line = line[:m.end()] + f" ({gl})" + line[m.end():]
+                seen.add(k)
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
+def fit_telegram(text, limit=3900):
+    """Keep a page inside Telegram's message limit by shortening the DETAILS block, never the summary."""
+    if len(text) <= limit:
+        return text
+    marker = "──── 📋 DETAILS (optional) ────"
+    head, sep, tail = text.partition(marker)
+    if not sep:
+        return text[:limit - 1] + "…"
+    foot_i = tail.rfind(DISCLAIMER)
+    foot = tail[foot_i:] if foot_i >= 0 else ""
+    lines = (tail[:foot_i] if foot_i >= 0 else tail).split("\n")
+    while lines and len(head) + len(marker) + len("\n".join(lines)) + len(foot) + 40 > limit:
+        lines.pop()
+    return head + marker + "\n".join(lines) + "\n…(details shortened)\n" + foot
 
 
 # ============================================================
@@ -1561,21 +1857,29 @@ def _head(title, coin, tf, price):
             f"Price {fmt_p(price)}", ""]
 
 
-def _wrap(head, plain, body, do, glossary=None, st=None, price=None, pools=None):
+UR_PAGE_NOTE = "ℹ️ یہ صفحہ صرف وضاحت کرتا ہے کہ چارٹ کیا دکھا رہا ہے۔ خریدنے، بیچنے یا رکنے کا فیصلہ صرف 🧠 Sheet پر ہوتا ہے۔"
+EN_PAGE_NOTE = "ℹ️ This page only explains what the chart shows. The buy / sell / wait decision is made in ONE place: tap 🧠 Sheet."
+
+
+def _wrap(head, plain, body, mean, glossary=None, st=None, price=None, pools=None, ur=None):
+    """Pro Data page = what it shows + what it means (+ Urdu). It never gives the trade decision."""
     L = list(head)
-    if st:
-        L += ["📊 MARKET NOW"] + market_now(st, price)
-    else:
-        L += ["📊 MARKET NOW"]
-    L += list(plain) + ["", "👉 WHAT YOU SHOULD DO"] + [f"• {x}" for x in do]
+    L += ["📊 MARKET NOW"] + (market_now(st, price) if st else []) + list(plain)
+    L += ["", "💡 WHAT THIS MEANS (in simple English)"] + [f"• {x}" for x in mean]
     if st:
         L += [""] + next_lines(price, st, pools or [])
-    L += ["", "This page shows one topic only. For the final answer tap 🧠 Sheet.",
-          "", "──── 📋 DETAILS (optional) ────"] + list(body)
+    L += ["", EN_PAGE_NOTE, "", "──── 📋 DETAILS (optional) ────"] + list(body)
     if glossary:
-        L += ["", glossary]
+        L += ["", "ℹ️ " + glossary]
     L.append(DISCLAIMER)
-    return "\n".join(L)
+    en = explain_terms("\n".join(L))
+    if ur:
+        ur_block = ["", "🇵🇰 اردو میں", *ur["now"], *ur["plain"], *[f"• {x}" for x in ur["mean"]], UR_PAGE_NOTE]
+        # keep the Urdu block ABOVE the optional details so it is never the part that gets cut
+        marker = "──── 📋 DETAILS (optional) ────"
+        a, sep, b = en.partition(marker)
+        en = a.rstrip("\n") + "\n" + "\n".join(ur_block) + "\n\n" + sep + b
+    return fit_telegram(en)
 
 
 def report_structure(coin, tf, df):
@@ -1584,10 +1888,12 @@ def report_structure(coin, tf, df):
         return f"Not enough {tf} candles for {coin} (need 30+)."
     st = structure_state(d)
     price = float(d["close"].iloc[-1])
-    plain, do = plain_structure(st, price)
-    return _wrap(_head("📐 MARKET STRUCTURE", coin, tf, price), plain, structure_lines(st, price), do,
+    plain, mean = plain_structure(st, price)
+    plain_u, mean_u = plain_structure(st, price, "ur")
+    return _wrap(_head("📐 MARKET STRUCTURE", coin, tf, price), plain, structure_lines(st, price), mean,
                  "HH/HL = buyers winning, LH/LL = sellers winning. BOS = trend continues; CHoCH = first break against it (early warning).",
-                 st=st, price=price, pools=liquidity_pools(d))
+                 st=st, price=price, pools=liquidity_pools(d),
+                 ur=dict(now=market_now(st, price, lang="ur"), plain=plain_u, mean=mean_u))
 
 
 def report_liquidity(coin, tf, df):
@@ -1600,13 +1906,16 @@ def report_liquidity(coin, tf, df):
     br = classify_breaks(d, pools)
     hunts = stop_hunts(d, br)
     ind = inducement(d, st)
-    plain, do = plain_liquidity(price, pools, br, hunts)
-    return _wrap(_head("💧 LIQUIDITY MAP", coin, tf, price), plain, liquidity_lines(price, pools, br, hunts, ind), do,
+    plain, mean = plain_liquidity(price, pools, br, hunts)
+    plain_u, mean_u = plain_liquidity(price, pools, br, hunts, "ur")
+    return _wrap(_head("💧 LIQUIDITY MAP", coin, tf, price), plain, liquidity_lines(price, pools, br, hunts, ind), mean,
                  "Sweep = wick through + close back inside (stops grabbed). Genuine breakout = close beyond that HOLDS on volume.",
-                 st=st, price=price, pools=pools)
+                 st=st, price=price, pools=pools,
+                 ur=dict(now=market_now(st, price, lang="ur"), plain=plain_u, mean=mean_u))
 
 
 def report_smc(coin, tf, df, mtf=None, combo=None, cvd=None):
+    """Smart-money zones: describes where big orders sat. No trade call here - that is the Sheet's job."""
     d = prep(df)
     if len(d) < 40:
         return f"Not enough {tf} candles for {coin} (need 40+)."
@@ -1614,18 +1923,24 @@ def report_smc(coin, tf, df, mtf=None, combo=None, cvd=None):
     price = float(d["close"].iloc[-1])
     pools = liquidity_pools(d)
     br = classify_breaks(d, pools)
-    hunts = stop_hunts(d, br)
     obs, fvgs, pdi = order_blocks(d, st), fair_value_gaps(d), premium_discount(d, st)
     conf = smc_confluence(price, st, pools, br, obs, fvgs, pdi)
-    reg, at = market_regime(d, st), atr_stats(d)
-    wd = what_to_do(price, st, pools, br, hunts, obs, fvgs, pdi, conf, mtf, combo, reg, at, cvd, None)
-    plain, _ = plain_smc(price, pdi, conf)
-    L = list(_head("🧱 SMART-MONEY ZONES", coin, tf, price)) + ["📊 MARKET NOW"] + market_now(st, price, reg) + plain
-    L += [""] + action_lines(wd) + [""] + next_lines(price, st, pools, wd["plan"])
-    L += ["", f"(Based on the {tf} chart only. For the final answer tap 🧠 Sheet.)",
-          "", "──── 📋 DETAILS (optional) ────"] + smc_lines(price, obs, fvgs, pdi, conf)
-    L.append(DISCLAIMER)
-    return "\n".join(L)
+    reg = market_regime(d, st)
+    plain, mean = plain_smc(price, pdi, conf)
+    plain_u, mean_u = plain_smc(price, pdi, conf, "ur")
+    zones = []
+    live = sorted([o for o in obs if o["status"] != "broken"], key=lambda o: abs(price - o["mid"]))[:2]
+    for o in live:
+        zones.append(f"A {o['side']} order block sits at {fmt_p(o['bottom'])} - {fmt_p(o['top'])} "
+                     f"({(o['mid'] - price) / price * 100:+.1f}% from price): big orders were placed there before.")
+    for f in sorted([f for f in fvgs if f["status"] != "filled"], key=lambda f: abs(price - f["mid"]))[:1]:
+        zones.append(f"A {f['side']} fair value gap sits at {fmt_p(f['bottom'])} - {fmt_p(f['top'])} "
+                     f"({(f['mid'] - price) / price * 100:+.1f}% from price): price often comes back to fill such gaps.")
+    mean = list(mean) + zones
+    return _wrap(_head("🧱 SMART-MONEY ZONES", coin, tf, price), plain, smc_lines(price, obs, fvgs, pdi, conf), mean,
+                 "Order block = last opposite candle before a structure break. FVG = 3-candle imbalance. OTE = 62-79% pullback of the last leg.",
+                 st=st, price=price, pools=pools,
+                 ur=dict(now=market_now(st, price, reg, lang="ur"), plain=plain_u, mean=mean_u))
 
 
 def report_flow(coin, tf, df, taker_buy=None, book=None, taker_fee=0.001, maker_fee=0.0008, sizes=(1000, 10000, 100000)):
@@ -1651,10 +1966,12 @@ def report_flow(coin, tf, df, taker_buy=None, book=None, taker_fee=0.001, maker_
         body.append(f"Market vs limit on ${sizes[min(1, len(sizes) - 1)]:,.0f}: market order costs about ${L_cost['market_cost']:,.2f} "
                     f"(taker fee + slippage), a limit order at the touch ≈ ${L_cost['limit_cost']:,.2f} (maker fee) - "
                     f"saves ${L_cost['saving']:,.2f} but only if it gets filled.")
-    plain, do = plain_flow(cvd, vp, ae, bm)
-    return _wrap(_head("🌊 ORDER FLOW", coin, tf, price), plain, body, do,
+    plain, mean = plain_flow(cvd, vp, ae, bm)
+    plain_u, mean_u = plain_flow(cvd, vp, ae, bm, "ur")
+    return _wrap(_head("🌊 ORDER FLOW", coin, tf, price), plain, body, mean,
                  "CVD = who is hitting the market (aggressive). POC = the fair-price magnet. Price moves fast through low-volume nodes.",
-                 st=st, price=price, pools=liquidity_pools(d))
+                 st=st, price=price, pools=liquidity_pools(d),
+                 ur=dict(now=market_now(st, price, lang="ur"), plain=plain_u, mean=mean_u))
 
 
 def report_perp(coin, price_hist, oi_hist, funding, ls, liq_long=None, liq_short=None, window_label="24h"):
@@ -1667,9 +1984,11 @@ def report_perp(coin, price_hist, oi_hist, funding, ls, liq_long=None, liq_short
     head = _head("📈 PERPETUAL FUTURES", coin, "", price) if price else [f"📈 PERPETUAL FUTURES - {coin}", "━━━━━━━━━━━━━━━━━━━━", ""]
     body = perp_lines(pc if pc is not None else 0.0, oc, funding, ls, cascade, combo,
                       oi_usd=oi_hist[-1] if oi_hist else None, window_label=window_label)
-    plain, do = plain_perp(combo, funding, pc, oc)
-    return _wrap(head, plain, body, do,
-                 "Price + open interest = is NEW money entering? Funding = how crowded one side is. Crowded + a sharp move = liquidation cascade.")
+    plain, mean = plain_perp(combo, funding, pc, oc)
+    plain_u, mean_u = plain_perp(combo, funding, pc, oc, "ur")
+    return _wrap(head, plain, body, mean,
+                 "Price + open interest = is NEW money entering? Funding = how crowded one side is. Crowded + a sharp move = liquidation cascade.",
+                 ur=dict(now=[], plain=plain_u, mean=mean_u))
 
 
 def report_mtf(coin, dfs, main_tf="1h"):
@@ -1698,52 +2017,43 @@ def report_mtf(coin, dfs, main_tf="1h"):
         body += ["", "Anchored VWAP (fair price of everyone who bought/sold since the anchor):"]
         for name, v in vw.items():
             body.append(f"• from {name}: {fmt_p(v['vwap'])} (band {fmt_p(v['lower'])} - {fmt_p(v['upper'])}) - price {v['price_vs']} by {abs(v['dist_pct']):.2f}%")
-    plain, do = plain_mtf(m, reg)
-    return _wrap(_head("🧭 MULTI-TIMEFRAME + CONTEXT", coin, "", price), plain, body, do,
+    plain, mean = plain_mtf(m, reg)
+    plain_u, mean_u = plain_mtf(m, reg, "ur")
+    return _wrap(_head("🧭 MULTI-TIMEFRAME + CONTEXT", coin, "", price), plain, body, mean,
                  "Higher timeframes set the bias; lower ones give the entry. ATR = normal candle size (use it for stops).",
-                 st=st, price=price, pools=liquidity_pools(main))
+                 st=st, price=price, pools=liquidity_pools(main),
+                 ur=dict(now=market_now(st, price, reg, lang="ur"), plain=plain_u, mean=mean_u))
 
 
-def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None, perp_data=None):
-    """One compact sheet: the headline of every module + the full decision."""
+def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None, perp_data=None, verdict=None, fmt_time=None):
+    """The ONLY page that gives the buy / sell / wait verdict. Pass `verdict` (from merge_verdict) so it is the
+    same one every other surface shows; without it a structure-only verdict is built from the candles."""
     d = prep(df)
     if len(d) < 40:
         return f"Not enough {tf} candles for {coin} (need 40+)."
-    st = structure_state(d)
-    price = float(d["close"].iloc[-1])
-    pools = liquidity_pools(d)
-    br = classify_breaks(d, pools)
-    hunts = stop_hunts(d, br)
-    obs, fvgs, pdi = order_blocks(d, st), fair_value_gaps(d), premium_discount(d, st)
-    conf = smc_confluence(price, st, pools, br, obs, fvgs, pdi)
+    good = {k: v for k, v in (dfs or {}).items() if v is not None and len(v) >= 30}
+    view = structure_view(d, good)
+    st, price, pdi, pools = view["st"], view["price"], view["pdi"], view["pools"]
+    v = verdict or verdict_from_structure(view, tf, coin)
     tb = taker_buy if (taker_buy is not None and len(taker_buy) == len(d)) else None
-    cvd, vp, ae = cvd_analysis(d, tb), volume_profile(d), absorption_exhaustion(d, tb)
-    reg, at = market_regime(d, st), atr_stats(d)
-    combo, perp_line = None, perp
+    cvd = cvd_analysis(d, tb)
+    reg, at = view["reg"], view["at"]
+    perp_line = perp
     if perp_data and (perp_data.get("funding") is not None or perp_data.get("oi")):
         ph, oh = perp_data.get("price") or [], perp_data.get("oi") or []
         pc = pct_chg(ph[-1], ph[0]) if len(ph) >= 2 else None
         oc = pct_chg(oh[-1], oh[0]) if len(oh) >= 2 else None
         casc = liquidation_cascade(ph, oh) if len(ph) >= 3 and len(oh) >= 3 else None
         combo = combine_derivs(pc, oc, perp_data.get("funding"), perp_data.get("ls"), casc)
-        bits = []
-        if perp_data.get("funding") is not None:
-            bits.append(f"funding {perp_data['funding'] * 100:+.4f}%")
-        if oc is not None:
-            bits.append(f"OI {oc:+.1f}% / 24h")
-        if perp_data.get("ls") is not None:
-            bits.append(f"L/S {perp_data['ls']:.2f}")
-        perp_line = plain_perp(combo, perp_data.get("funding"), pc, oc)[0][0] if combo else " | ".join(bits)
-    m = None
-    if dfs:
-        good = {k: v for k, v in dfs.items() if v is not None and len(v) >= 30}
-        if good:
-            m = mtf_alignment(good)
-    wd = what_to_do(price, st, pools, br, hunts, obs, fvgs, pdi, conf, m, combo, reg, at, cvd, vp)
+        perp_line = plain_perp(combo, perp_data.get("funding"), pc, oc)[0][0]
 
     L = _head("🧠 PRO DATA SHEET", coin, tf, price)
-    L += ["📊 MARKET NOW"] + market_now(st, price, reg, m)
-    L += [""] + action_lines(wd) + [""] + next_lines(price, st, pools, wd["plan"])
+    L += verdict_lines(v, fmt_time) + [""]
+    L += ["📊 MARKET NOW"] + market_now(st, price, reg, view["mtf"])
+    if v["action"] in ("BUY", "SELL") and v.get("plan"):
+        L += [""] + next_lines(price, st, pools, v["plan"])
+    else:
+        L += [""] + next_lines(price, st, pools)
 
     sup, res = nearest_levels(price, st, pools)
     r = cvd["delta_ratio10"]
@@ -1758,9 +2068,11 @@ def report_pro(coin, tf, df, dfs=None, perp=None, taker_buy=None, book=None, per
              + ("" if cvd["real"] else " (estimated)"))
     if perp_line:
         L.append("Futures: " + perp_line)
-    L.append(f"Typical candle size: {at['atr_pct']:.2f}% of price")
-    L += ["", "More detail: tap the buttons below.", DISCLAIMER]
-    return "\n".join(L)
+    L.append(f"Typical candle size (ATR): {at['atr_pct']:.2f}% of price")
+    en = explain_terms("\n".join(L))
+    ur = ["", "🇵🇰 اردو میں", *verdict_lines(v, fmt_time, "ur"), *market_now(st, price, reg, view["mtf"], "ur")]
+    out = en + "\n" + "\n".join(ur) + "\n\nMore detail: tap the buttons below.\n" + DISCLAIMER
+    return fit_telegram(out)
 
 
 # ---------------- risk calculators: argument parsing + reports ----------------
