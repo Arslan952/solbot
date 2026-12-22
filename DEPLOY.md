@@ -54,4 +54,4 @@ Check with `docker compose ps` - it shows `healthy` when the bot is running.
 - Turn the GitHub schedule OFF (disable the "BTC Market Bot" workflow) or two copies will fight over the
   same Telegram token (getUpdates conflict).
 - Some exchanges block cloud IP ranges; the bot falls back between Binance and OKX - check `/health`.
-- The Docker files were not run in the build environment (no Docker there); if anything fails, send me the log.
+- The image copies `bot.py` and `smc.py` (Pro Data and risk tools need both). The Docker files were not run in the build environment (no Docker there); if anything fails, send me the log.
