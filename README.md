@@ -21,7 +21,7 @@ and has buttons to jump to the other modules / timeframes (the same message is e
   **Fibonacci** retracements + extensions, **anchored VWAP**.
 - `/pro` - one-screen sheet with the headline of all of the above **and the decision**.
 - **Every report now ends with "WHAT TO DO NOW" and starts with "IN PLAIN WORDS".** The decision is built from the data:
-  LOOK FOR LONGS / LOOK FOR SHORTS / SETUP IS LIVE / WEAK LEAN / WAIT, with confidence, the reasons in plain English,
+  LOOK FOR LONGS / LOOK FOR SHORTS / SETUP IS LIVE / WEAK LEAN / WAIT, with signal agreement (not a win chance), the reasons in plain English,
   the buy/sell zone, stop loss, two targets (real liquidity levels first) with R:R, a ready `/size` command, what would
   change the call (for example "wait for a close above X"), and cautions (crowded positioning, volatile regime, wide stop).
   When the signals disagree it says WAIT and tells you exactly what to wait for.
@@ -44,8 +44,8 @@ prompts to look at the chart, not as signals.
 - **Friendly errors:** failed analyses/scans say what to check and offer a **🔄 Try again** button.
 
 ## New in v3.7 - reliability, honesty and buttons
-- **Button menu:** permanent buttons at the bottom of the chat (Report, Brief, Scan, Analyze coin, Dump risk, Movers,
-  My trade, Scoreboard, Plan, Health, Stats, Help). Tap *Analyze coin* and pick a coin - no typing. `/menu` shows it again.
+- **Button menu:** three permanent buttons - **🟢 Now** (what to do), **🔍 Why** (reasons and evidence), **📚 Learn** (words, risk
+  tools, help, settings). Each opens the old features grouped by the question they answer. `/menu` shows it again.
 - **Alerts fixed:** price alerts now look at candle highs/lows, so a quick wick through your level is no longer missed;
   candle-close alerts work for **any coin** (`/alert close SOL 1h above 200`) and check every candle that closed since the last check.
 - **Honest scoreboard:** each pick gets a stop of about 1/3 of that coin's own 24h range (2-8%) and a target 1.67x the stop
@@ -126,3 +126,14 @@ The backtest covers the technical rules only; live signals also use news/futures
 - The scanner uses ~100 API calls per run; free sources can rate-limit or be blocked from GitHub's US servers (`/health`).
 - On GitHub Actions the scan runs only while a session is active; a server is smoother. Commands are answered during a scan.
 - Pinning works in a private chat; in a group the bot must be admin. Spot ETF flows and whale/social data are not included (no free reliable API).
+
+
+## One final verdict (v4)
+- Reports, chart analysis, coin cards and the 🧠 Sheet all show the SAME verdict from `get_verdict()` (bot.py) / `merge_verdict()` (smc.py).
+- BUY / SELL only when the indicator engine and the chart-structure engine agree; safety blockers (thin volume, wide spread, news, big event) give NO TRADE; everything else is WAIT.
+- Every verdict shows its timeframe and a "valid until" time (a few candles after the next close; shortened before a big event).
+- "Signal agreement" (0-100 and bars) says how strongly the checks agree. It is NOT a chance of winning.
+- The other Pro Data pages (/structure /liquidity /smc /flow /perp /mtf) only explain the chart, in simple English and Urdu, with jargon explained where it appears.
+- The live BTC/focus-coin trade alert is gated by the verdict. The backtest (`--backtest`) does not use the verdict, because history for news, spread and volume is not available.
+- Every BUY/SELL on the Sheet is saved and followed (`/ideas`); every finished signal or trade gets a "what happened and why" note.
+- Headline reading understands negation ("fails to rally", "approval delayed" are not good news).
