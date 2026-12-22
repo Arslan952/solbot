@@ -1019,10 +1019,12 @@ def news_key(item):
 
 
 def news_impact(item):
-    text = f"{item.get('title', '')} {item.get('description', '')}"
+    text = f"{item.get('title', '')}. {item.get('description', '')}"
     hs = sum(1 for rx in _HIGH_RX if rx.search(text))
-    bs = sum(1 for rx in _BULL_RX if rx.search(text))
-    rs = sum(1 for rx in _BEAR_RX if rx.search(text))
+    bull_plain, bull_flipped = count_hits(text, _BULL_RX)      # "fails to rally" = bad news, not good news
+    bear_plain, _ = count_hits(text, _BEAR_RX)                  # a flipped bad word ("no hack") only cancels itself
+    bs = bull_plain
+    rs = bear_plain + bull_flipped
 
     direction = "BULLISH" if bs > rs else "BEARISH" if rs > bs else "MIXED"
     impact = "HIGH" if hs >= 2 else "MEDIUM" if hs == 1 else "LOW"
@@ -1727,7 +1729,7 @@ def scenario_levels(tech, live_price=None):
 # ============================================================
 
 def build_trade_plan(bias, tech, levels, events, account=ACCOUNT_DEFAULT,
-                     risk_pct=RISK_PCT_DEFAULT, cooldown_min=0.0, paused=False, guard_text=None):
+                     risk_pct=RISK_PCT_DEFAULT, cooldown_min=0.0, paused=False, guard_text=None, verdict=None):
     plan = {"action": "WAIT", "why": [], "strength": "", "score": bias["score"]}
 
     if not levels:
@@ -1785,6 +1787,17 @@ def build_trade_plan(bias, tech, levels, events, account=ACCOUNT_DEFAULT,
             why.append(f"Volume is thin ({vr:.1f}x normal). Moves without volume often fade.")
         else:
             action = cand
+
+    # One final verdict: a LONG / SHORT setup is shown only when the shared verdict says the same (BUY / SELL).
+    if verdict is not None and action in ("LONG", "SHORT"):
+        want = "BUY" if action == "LONG" else "SELL"
+        if verdict.get("action") == "UNKNOWN":
+            action = "WAIT"
+            why.append("The final verdict could not be loaded right now, so no new setup is shown.")
+        elif verdict.get("action") != want:
+            action = "WAIT"
+            why.append(f"The final verdict ({verdict.get('tf', '1h')} chart) is {verdict.get('action')}, not {want}: "
+                       "the indicator and chart-structure checks must agree first.")
 
     plan["action"] = action
     plan["strength"] = "STRONG" if abs(score) >= 3.5 else "MODERATE"
@@ -1845,7 +1858,7 @@ def plan_text_lines(plan, bias):
         sgn2 = "-" if long else "+"
         lines += [
             f"✅ {plan['action']} ({'BUY' if long else 'SELL'}) setup - {plan['strength']} "
-            f"- setup strength {strength_stars(bias['score'])}",
+            f"- signal agreement {strength_stars(bias['score'])} (not a win chance)",
             f"Order:         {'BUY' if long else 'SELL'} LIMIT at {fmt_price(plan['entry'])} "
             f"(waits for a small pullback; auto-cancels if not filled in {EXPIRE_MIN // 60}h)",
             f"Stop-loss:     {fmt_price(plan['stop'])}  ({sgn2}{plan['risk_pct']:.2f}%)  <- exit here if wrong",
@@ -1999,7 +2012,28 @@ def advance_trade(t, high, low, ts):
     return ev
 
 
+def trade_story(t, outcome):
+    """'What happened and why' lines for a finished live trade."""
+    risk = t.get("risk") or 0
+    if risk <= 0:
+        return []
+    sgn = 1 if t["action"] == "LONG" else -1
+    mfe = max(0.0, (t.get("peak", t["entry"]) - t["entry"]) * sgn / risk)
+    start = t.get("entered_at") or t.get("created") or time.time()
+    dur = (t.get("closed_at") or time.time()) - start
+    key = {"STOP": "stop", "TP2": "tp2", "BREAKEVEN": "tp1_be", "TRAIL": "tp1_be", "EXPIRED": "expired", "MISSED": "missed"}.get(outcome)
+    if not key:
+        return []
+    return story_lines(key, t.get("result_r") or 0, mfe, None, dur, t.get("reasons"))
+
+
 def trade_event_text(t, name, price, state):
+    txt = _trade_event_text(t, name, price, state)
+    st = trade_story(t, name) if name in ("STOP", "TP2", "BREAKEVEN", "TRAIL", "EXPIRED", "MISSED") else []
+    return txt + ("\n\n📝 " + "\n".join(st) if st else "")
+
+
+def _trade_event_text(t, name, price, state):
     a = t["action"]
     usd = lambda r: r * (t.get("risk_usd") or 0)
 
@@ -2210,6 +2244,7 @@ def process_signal(state, plan, bias, live_price):
     if sig and streak["count"] >= confirm_needed():
         t = new_trade(plan, now)
         t["features"] = signal_features(bias, plan)
+        t["reasons"] = list(bias.get("reasons") or [])[:3]
         state["active_trade"] = t
         streak["count"] = 0
         lines = ["🚨 TRADE ALERT", "━━━━━━━━━━━━━━━━━━━━"]
@@ -2461,11 +2496,13 @@ def build_report(state):
         if plan["action"] == "WAIT" or plan["action"] != t["action"]:
             head.append("(No new trade while this one is active.)")
     else:
+        if c.get("verdict") and smc is not None:
+            head += smc.verdict_lines(c["verdict"], fmt_verdict_time, with_plan=False)[:5] + [""]
         head += plan_text_lines(plan, bias)
 
     summary = list(head) + [
         "",
-        f"Mood: {bias['bias']} (strength {strength_stars(bias['score'])}) | 1h: {trend_words(h1.get('trend'))} "
+        f"Mood: {bias['bias']} (signal agreement {strength_stars(bias['score'])}) | 1h: {trend_words(h1.get('trend'))} "
         f"| 4h: {trend_words(h4.get('trend'))}",
     ]
     nxt = upcoming_high_event(events, 7 * 24 * 60)
@@ -2678,7 +2715,7 @@ def perp_summary_line(coin):
     return " | ".join(parts) if parts else None
 
 
-def build_pro_report(module, coin, tf):
+def build_pro_report(module, coin, tf, state=None):
     if module == "perp":
         b = get_perp_bundle(coin)
         if not b["price"] or not b["oi"]:
@@ -2705,8 +2742,17 @@ def build_pro_report(module, coin, tf):
     if module == "flow":
         return smc.report_flow(coin, tf, df, taker_buy=taker, book=get_order_book(coin))
     dfs = {t: pro_candles(coin, t)[0] for t in ("1h", "4h", "1d")}
-    return smc.report_pro(coin, tf, df, dfs={t: d for t, d in dfs.items() if d is not None},
-                          perp_data=get_perp_bundle(coin), taker_buy=taker)
+    v = None
+    if state is not None:                       # the SAME verdict the report, chart analysis and coin card show
+        try:
+            v = get_verdict(state, coin, tf)[0]
+        except Exception:
+            traceback.print_exc()
+    text = smc.report_pro(coin, tf, df, dfs={t: d for t, d in dfs.items() if d is not None},
+                          perp_data=get_perp_bundle(coin), taker_buy=taker, verdict=v, fmt_time=fmt_verdict_time)
+    if v is not None:
+        log_pro_idea(state, v)                  # saved and followed, so /ideas shows whether Pro ideas work
+    return text
 
 
 def pro_nav(module, coin, tf):
@@ -2724,7 +2770,7 @@ def cmd_pro(state, module, args):
     coin, tf = pro_args(args)
     wait = tg_send(f"🧠 Loading {coin} {tf} data...", None, False, "low")
     try:
-        text = build_pro_report(module, coin, tf)
+        text = build_pro_report(module, coin, tf, state)
     except Exception:
         traceback.print_exc()
         text = None
@@ -2746,7 +2792,7 @@ def handle_pro_callback(state, cq):
     _, module, coin, tf = parts
     mid = (cq.get("message") or {}).get("message_id")
     try:
-        text = build_pro_report(module, coin, tf)
+        text = build_pro_report(module, coin, tf, state)
     except Exception:
         traceback.print_exc()
         text = None
@@ -2781,26 +2827,53 @@ RISK_MENU_TEXT = ("🧮 RISK TOOLS (type the command with your numbers)\n"
                   "/leverage 65000 10 long 2 - liquidation price and safest leverage")
 
 
-MENU_ROWS = [
-    ["📊 Report", "☀️ Brief", "🎯 Scan"],
-    ["🔎 Analyze coin", "📉 Dump risk", "🔥 Movers"],
-    ["🧾 My trade", "🏁 Scoreboard", "📅 Plan"],
-    ["🩺 Health", "📖 Stats"],
-    ["🧠 Pro data", "🧮 Risk tools"],
-    ["⚙️ Settings", "❓ Help"],
-]
+MENU_ROWS = [["🟢 Now", "🔍 Why", "📚 Learn"]]
+
+# Three buttons; each opens the old features grouped by the question they answer.
+SUBMENUS = {
+    "now": ("🟢 NOW - what is happening and what to do", [
+        ("📊 Report", "report"), ("🧠 Verdict (Sheet)", "pro data"), ("🎯 Scan", "scan"),
+        ("☀️ Brief", "brief"), ("🔥 Movers", "movers"), ("🧾 My trade", "my trade")]),
+    "why": ("🔍 WHY - the reasons and the evidence", [
+        ("🔎 Analyze coin", "analyze coin"), ("🧠 Pro data pages", "pro data"), ("📉 Dump risk", "dump risk"),
+        ("🧪 Pro ideas record", "ideas"), ("🏁 Scoreboard", "scoreboard"), ("📖 Stats", "stats"), ("📅 Plan", "plan")]),
+    "learn": ("📚 LEARN - words, risk maths, help", [
+        ("📖 Words explained", "glossary"), ("🧮 Risk tools", "risk tools"), ("❓ Help", "help"),
+        ("🩺 Health", "health"), ("⚙️ Settings", "settings")]),
+}
 MENU_ACTIONS = {"report": "/report", "brief": "/brief", "scan": "/scan", "dump risk": "/dump",
                 "movers": "/movers", "my trade": "/trade", "scoreboard": "/scanstats",
                 "plan": "/plan", "health": "/health", "stats": "/stats", "help": "/help",
                 "menu": "/menu", "settings": "/settings", "analyze coin": "pick:analyze",
-                "pro data": "pick:pro", "risk tools": "pick:risk"}
+                "pro data": "pick:pro", "risk tools": "pick:risk", "now": "menu:now", "why": "menu:why",
+                "learn": "menu:learn", "ideas": "/ideas", "glossary": "/glossary"}
+
+
+def submenu_markup(name):
+    title, items = SUBMENUS[name]
+    rows = [[{"text": lbl, "callback_data": "mn:" + key} for lbl, key in items[i:i + 2]] for i in range(0, len(items), 2)]
+    return title, {"inline_keyboard": rows}
+
+
+def run_menu_action(state, action):
+    if action.startswith("menu:"):
+        title, mk = submenu_markup(action[5:])
+        tg_send(title, mk, False, "low")
+    elif action == "pick:pro":
+        tg_send(PRO_MENU_TEXT.format(coin=focus_base()), pro_nav("pro", focus_base(), "1h"), False, "low")
+    elif action == "pick:risk":
+        tg_send(RISK_MENU_TEXT, None, False, "low")
+    elif action == "pick:analyze":
+        send("🔎 Which coin? Tap one - or just type any ticker (e.g. SOL).", coin_picker(state))
+    else:
+        handle_command(state, action, [])
 
 
 def menu_markup():
     """Permanent buttons at the bottom of the chat - no typing needed."""
     return {"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
             "resize_keyboard": True, "is_persistent": True,
-            "input_field_placeholder": "Tap a button, or type a coin like SOL"}
+            "input_field_placeholder": "Tap Now / Why / Learn, or type a coin like SOL"}
 
 
 def coin_picker(state):
@@ -2841,6 +2914,7 @@ BOT_COMMANDS = [
     ("quiet", "Quiet hours /quiet 00:00-07:00"), ("lang", "Language en|simple|ur"),
     ("coins", "Choose coins to monitor /coins add PEPE"), ("card", "Full BUY/SELL/WAIT card /card SOL 4h"),
     ("cards", "Cards for all selected coins"), ("cardstats", "Record of coin card signals"),
+    ("ideas", "Did the Pro Data ideas work?"),
     ("follow", "Main report & signals follow a coin /follow SOL"),
     ("help", "All commands"),
 ]
@@ -3208,9 +3282,11 @@ def explain_drivers(snap, derivs, items, tk):
         drivers.append((1.5, f"Funding is very negative ({f * 100:+.3f}%) - crowded shorts, squeeze risk."))
 
     text = " ".join(i["title"] for i in items)
-    tags = [name for name, rx in _CAT_RX.items() if rx.search(text)]
+    tags, failed = catalyst_tags(items)
     if tags:
         drivers.append((3.0, "Headlines mention: " + ", ".join(tags) + "."))
+    if failed:
+        drivers.append((3.0, "Headlines say these did NOT happen or were delayed: " + ", ".join(failed) + "."))
 
     sname, members = sector_of(base)
     if sname:
@@ -3858,7 +3934,7 @@ def build_daily_plan(state):
     price = (c.get("ticker") or {}).get("price") or levels.get("price")
     lt = local_now(state)
     L = [B(f"🗓 DAILY PLAN - {lt.strftime('%a %d %b')}"), "━━━━━━━━━━━━━━━━━━━━",
-         f"{focus_base()} {esc(fmt_price(price))} | mood {esc(bias['bias'])} {strength_stars(bias['score'])}",
+         f"{focus_base()} {esc(fmt_price(price))} | mood {esc(bias['bias'])} · signal agreement {strength_stars(bias['score'])}",
          f"Signal now: <b>{esc(plan['action'])}</b>"
          + (f" - {esc(plan['why'][0])}" if plan.get("why") else "")]
     if levels:
@@ -3936,7 +4012,7 @@ def why_signal_text(t):
     f = t.get("features") or {}
     L = [B(f"🔎 WHY THIS {t['action']} SIGNAL"), ""]
     if f:
-        L.append(f"Score {f.get('score', 0):+.1f} → setup strength {strength_stars(f.get('score', 0))}")
+        L.append(f"Score {f.get('score', 0):+.1f} → signal agreement {strength_stars(f.get('score', 0))} (not a win chance)")
         L += ["• " + esc(r) for r in (f.get("reasons") or [])[:6]]
         L += ["", B("Filters that passed"),
               f"• Trend alignment: 4h {esc(f.get('t4h'))}, 1h {esc(f.get('t1h'))}, 15m {esc(f.get('t15'))}",
@@ -4295,15 +4371,7 @@ def handle_text(state, text):
         return
     key = re.sub(r"[^A-Za-z ]", "", t).strip().lower()           # button labels, emoji-proof
     if key in MENU_ACTIONS and len(t) <= 24:
-        action = MENU_ACTIONS[key]
-        if action == "pick:pro":
-            tg_send(PRO_MENU_TEXT.format(coin=focus_base()), pro_nav("pro", focus_base(), "1h"), False, "low")
-        elif action == "pick:risk":
-            tg_send(RISK_MENU_TEXT, None, False, "low")
-        elif action == "pick:analyze":
-            send("🔎 Which coin? Tap one - or just type any ticker (e.g. SOL).", coin_picker(state))
-        else:
-            handle_command(state, action, [])
+        run_menu_action(state, MENU_ACTIONS[key])
         return
     if _BRIEF_RX.search(low) or (re.search(r"\bpump", low) and re.search(r"\bdump", low)
                                  and re.search(r"\b(coin|coins|crypto|today|morning)\b", low)):
@@ -4688,7 +4756,7 @@ def analysis_html(base, tf, an, mtf, tk=None):
     s = an["snap"]
     bias_icon = {"BULLISH": "🟢", "BEARISH": "🔴"}.get(an["bias"], "🟡")
     L = [B(f"📊 {base} {tf} CHART ANALYSIS"), esc(utc_text()),
-         f"Price {esc(fmt_price(an['price']))} | {bias_icon} Bias: <b>{esc(an['bias'])}</b> "
+         f"Price {esc(fmt_price(an['price']))} | {bias_icon} Chart bias: <b>{esc(an['bias'])}</b> "
          f"(evidence score {an['bias_pts']:+.1f})", "━━━━━━━━━━━━━━━━━━━━", "",
          B("Trend & strength"),
          f"• {arrow(s['trend'])} {esc(trend_words(s['trend']))} on {esc(tf)}",
@@ -4764,7 +4832,7 @@ def analysis_quick_html(base, tf, an, mtf):
     s = an["snap"]
     icon = {"BULLISH": "🟢", "BEARISH": "🔴"}.get(an["bias"], "🟡")
     L = [B(f"📊 {base} {tf} CHART ANALYSIS") + " - quick read",
-         f"{icon} <b>{esc(an['bias'])}</b> | price {esc(fmt_price(an['price']))} | evidence {an['bias_pts']:+.1f}",
+         f"{icon} Chart bias <b>{esc(an['bias'])}</b> | price {esc(fmt_price(an['price']))} | evidence {an['bias_pts']:+.1f}",
          f"• {arrow(s['trend'])} {esc(trend_words(s['trend']))} · {esc(trend_strength_words(s.get('adx')))}"]
     if mtf:
         own = s["trend"] in ("BULLISH", "WEAK BULLISH")
@@ -4799,20 +4867,32 @@ def analysis_markup(base, tf, full=False):
 def build_analysis(state, base, tf, use_cache=True):
     """Returns (quick_html, full_html) or None when there is not enough data."""
     hit = ANALYSIS_CACHE.get((base, tf))
-    if use_cache and hit and time.time() - hit["ts"] < 1800:
-        return hit["quick"], hit["full"]
-    df = add_indicators(get_klines(tf, 300, base + "USDT"))
-    an = analyze_df(df, tf) if len(df) >= 60 else None
-    if not an:
-        return None
-    mtf = mtf_context(base, tf)
-    quick = localize(analysis_quick_html(base, tf, an, mtf), state)
-    full = localize(analysis_html(base, tf, an, mtf), state)
-    ANALYSIS_CACHE[(base, tf)] = {"ts": time.time(), "quick": quick, "full": full}
-    if len(ANALYSIS_CACHE) > 40:
-        for k in sorted(ANALYSIS_CACHE, key=lambda k: ANALYSIS_CACHE[k]["ts"])[:10]:
-            ANALYSIS_CACHE.pop(k, None)
-    return quick, full
+    if not (use_cache and hit and time.time() - hit["ts"] < 1800):
+        df = add_indicators(get_klines(tf, 300, base + "USDT"))
+        an = analyze_df(df, tf) if len(df) >= 60 else None
+        if not an:
+            return None
+        mtf = mtf_context(base, tf)
+        quick = localize(analysis_quick_html(base, tf, an, mtf), state)
+        full = localize(analysis_html(base, tf, an, mtf), state)
+        if smc is not None:                         # jargon gets a plain-words meaning at first use
+            full = smc.explain_terms(full, terms={"RSI", "VWAP", "ADX", "ATR"})
+        hit = {"ts": time.time(), "quick": quick, "full": full}
+        ANALYSIS_CACHE[(base, tf)] = hit
+        if len(ANALYSIS_CACHE) > 40:
+            for k in sorted(ANALYSIS_CACHE, key=lambda k: ANALYSIS_CACHE[k]["ts"])[:10]:
+                ANALYSIS_CACHE.pop(k, None)
+    vtxt = ""
+    try:                                            # the verdict is added fresh each time: it is cached separately and expires sooner
+        vtxt = verdict_html(get_verdict(state, base, tf)[0])
+    except Exception:
+        traceback.print_exc()
+    pre = (vtxt + "\n━━━━━━━━━━━━━━━━━━━━\n") if vtxt else ""
+    # keep the title line first, put the verdict right under it
+    def put(text):
+        head, sep, rest = text.partition("\n")
+        return head + "\n" + pre + rest if pre else text
+    return put(hit["quick"]), put(hit["full"])
 
 
 def handle_analysis_toggle(state, cq):
@@ -5073,9 +5153,8 @@ def enrich_candidate(c):
         news.append(f"shorts are crowded (funding {f * 100:+.3f}%) - squeeze fuel")
     text = " ".join(i["title"] for i in items)
     blocked = False
-    for name, rx in _CAT_RX.items():
-        if not rx.search(text):
-            continue
+    real, flipped = catalyst_tags(items)
+    for name in real:
         if name in POS_TAGS:
             npos += POS_TAGS[name]
             news.append(f"headline catalyst: {name}")
@@ -5084,6 +5163,10 @@ def enrich_candidate(c):
             nflags.append(f"negative headline: {name}")
             if name in ("hack / exploit", "delisting"):
                 blocked = True
+    for name in flipped:
+        if name in POS_TAGS:
+            nneg -= POS_TAGS[name] / 2
+            nflags.append(f"headline says {name} failed / was delayed")
     if items and _RUMOR_RX.search(text):
         nflags.append("headline wording is rumor / unconfirmed")
     c.update(deriv_pts=dpts, news_pts=min(npos, 15) + nneg, news=news,
@@ -5242,7 +5325,7 @@ def _run_scan_inner(state, manual=False):
 
 def scan_caption(p):
     for n_tech in (4, 3, 2, 1):
-        L = [B(f"🎯 BREAKOUT WATCH — {p['coin']}  {quality_stars(p['total'])}  (score {p['total']:.0f})"),
+        L = [B(f"🎯 BREAKOUT WATCH — {p['coin']}  agreement {quality_stars(p['total'])}  (score {p['total']:.0f})"),
              f"Price {esc(fmt_price(p['price']))} | 24h {_pct(p.get('chg_24h'))}", "",
              B("Why technically")] + ["• " + esc(r) for r in p["reasons"][:n_tech]]
         L += ["", B("News / positioning")]
@@ -5318,7 +5401,7 @@ def scan_full_html(picks, finalists, danger):
          "A watch-list, not a prediction.</i>", ""]
     if picks:
         for i, p in enumerate(picks, 1):
-            L += [B(f"{i}. {p['coin']}  {quality_stars(p['total'])}  score {p['total']:.0f} (tech {p['tech']:.0f})"),
+            L += [B(f"{i}. {p['coin']}  agreement {quality_stars(p['total'])}  score {p['total']:.0f} (tech {p['tech']:.0f})"),
                   f"Price {esc(fmt_price(p['price']))} | 24h {_pct(p.get('chg_24h'))}"]
             L += ["• " + esc(r) for r in p["reasons"][:5]]
             L += ["• " + esc(r) for r in p["news"][:3]]
@@ -5776,15 +5859,18 @@ def enrich_downside(c):
         flags.append("longs are already being flushed (open interest falling) - part of the drop may be done")
     text = " ".join(i["title"] for i in items)
     npts = 0.0
-    for name, rx in _CAT_RX.items():
-        if not rx.search(text):
-            continue
+    real, flipped = catalyst_tags(items)
+    for name in real:
         if name in NEG_TAGS:
             npts += abs(NEG_TAGS[name])
             news.append(f"negative headline: {name}")
         elif name in POS_TAGS:
             npts -= 5
             flags.append(f"positive headline ({name}) could trigger a bounce")
+    for name in flipped:
+        if name in POS_TAGS:
+            npts += 3
+            news.append(f"{name} failed / was delayed - adds to the downside")
     c.update(deriv_pts=dpts, news_pts=clamp(npts, -10, 30), news=news, flags=c["flags"] + flags,
              headlines=[i["title"][:100] for i in items[:2]], funding=f, no_news=not items)
 
@@ -5824,11 +5910,11 @@ def run_downside_scan(state):
 
 def _up_block(i, c, detailed):
     strong = c["total"] >= SCAN_MIN_SCORE
-    tag = "★ strong setup" if strong else "watch"
+    tag = "strong agreement" if strong else "watch"
     if not detailed:
-        return [f"• <b>{esc(c['coin'])}</b> {quality_stars(c['total'])} {c['total']:.0f} ({tag}) - "
+        return [f"• <b>{esc(c['coin'])}</b> agreement {quality_stars(c['total'])} {c['total']:.0f} ({tag}) - "
                 + esc((c["reasons"] or ["building"])[0])]
-    L = [B(f"{i}. {c['coin']}  {quality_stars(c['total'])}  score {c['total']:.0f}  ({tag})"),
+    L = [B(f"{i}. {c['coin']}  agreement {quality_stars(c['total'])}  score {c['total']:.0f}  ({tag})"),
          f"Price {esc(fmt_price(c['price']))} | 24h {_pct(c.get('chg_24h'))}"]
     L += ["• " + esc(r) for r in c["reasons"][:2]]
     L += ["• " + esc(r) for r in c.get("news", [])[:1]]
@@ -6253,7 +6339,7 @@ def build_card(state, update_delta=False):
         n = (state.get("sig_streak") or {}).get("count", 0)
         confirming = f" - confirming {n}/{confirm_needed()}" if n < confirm_needed() else ""
         L.append(B(f"{icon} VERDICT: {plan['action']} setup{confirming}"))
-        L.append(f"Setup strength: {strength_stars(bias['score'])}")
+        L.append(f"Signal agreement: {strength_stars(bias['score'])} (not a win chance)")
         L.append(f"Order: {'BUY' if plan['action'] == 'LONG' else 'SELL'} LIMIT at {esc(fmt_price(plan['entry']))}")
         L.append(f"Stop: {esc(fmt_price(plan['stop']))} | TP1: {esc(fmt_price(plan['tp1']))} | "
                  f"TP2: {esc(fmt_price(plan['tp2']))}")
@@ -6266,7 +6352,7 @@ def build_card(state, update_delta=False):
         L.append(B("🟡 VERDICT: WAIT"))
         why = (plan.get("why") or ["No clear edge right now."])[0]
         L.append("Why: " + esc(why))
-        L.append(f"Mood strength: {strength_stars(bias['score'])} ({esc(bias['bias'])})")
+        L.append(f"Mood signal agreement: {strength_stars(bias['score'])} ({esc(bias['bias'])})")
 
     # ---- quick read
     stale_f = " (stale)" if "funding" in (futures.get("stale") or []) else ""
@@ -6456,8 +6542,9 @@ def tab_glossary(state):
         "<b>Limit order</b> - waits for your price instead of buying at once.",
         "<b>R</b> - your risk on one trade. +2R = won twice what you risked.",
         "<b>TP1 / TP2</b> - take-profit levels. At TP1 close half, stop to breakeven.",
-        "<b>Setup strength</b> - how many signals agree. NOT a probability of winning.",
-    ])
+        "<b>Signal agreement</b> - how many of our checks point the same way. NOT a probability of winning.",
+        "<b>Final verdict</b> - BUY / SELL only when the indicators AND the chart structure agree; otherwise WAIT. It is valid until the time shown.",
+    ] + ([f"<b>{esc(k)}</b> - {esc(v[0])}." for k, v in smc.GLOSS.items()] if smc is not None else []))
 
 
 TAB_BUILDERS = {"summary": lambda s: build_card(s), "trend": tab_trend, "futures": tab_futures,
@@ -6539,6 +6626,57 @@ _BEAR_RX = _compile_words([
     "liquidation", "selling", "sell-off", "bearish", "crash", "crashed",
     "sanction", "tariff", "inflation", "yields rise",
 ])
+
+
+# ---- negation: "fails to rally", "ETF approval delayed", "no hack found" must NOT read as the plain word ----
+_NEG_BEFORE_RX = re.compile(
+    r"\b(?:fail(?:s|ed|ing)?|unable|not|no|never|without|lack(?:s|ed|ing)?|miss(?:es|ed)?|stall(?:s|ed|ing)?|"
+    r"struggl\w+|can'?t|cannot|won'?t|doesn'?t|didn'?t|isn'?t|aren'?t|wasn'?t|den(?:y|ies|ied)|delay(?:s|ed)?|"
+    r"postpon\w+|cancel\w*|halt(?:s|ed)?|block(?:s|ed)?|scrap\w*|paus(?:e|es|ed)|suspend\w*|rule[sd]? out|"
+    r"loses?|lost|short of|rejects?)\b", re.I)
+_NEG_AFTER_RX = re.compile(
+    r"\b(?:delay\w*|postpon\w+|den(?:y|ies|ied)|reject\w*|cancel\w+|halt\w*|suspend\w+|withdrawn|scrapp\w+|"
+    r"fail\w*|stall\w*|paus(?:e|es|ed)|fizzl\w+|fades?|faded|fading|runs? out of steam|disappoint\w*)\b", re.I)
+
+
+def is_negated(text, start, end):
+    """True when a matched word is flipped by nearby wording (looked at inside the same clause only)."""
+    before = re.split(r"[.;:!?,]", text[max(0, start - 60):start])[-1]
+    after = re.split(r"[.;:!?,]", text[end:end + 60])[0]
+    b = re.findall(r"[\w'’-]+", before)[-4:]
+    a = re.findall(r"[\w'’-]+", after)[:3]
+    return bool(_NEG_BEFORE_RX.search(" ".join(b)) or _NEG_AFTER_RX.search(" ".join(a)))
+
+
+def count_hits(text, rxs):
+    """(plain hits, flipped hits) for a list of compiled word patterns."""
+    plain = flipped = 0
+    for rx in rxs:
+        for m in rx.finditer(text):
+            if is_negated(text, m.start(), m.end()):
+                flipped += 1
+            else:
+                plain += 1
+    return plain, flipped
+
+
+def catalyst_tags(items):
+    """Headline catalysts as (real, negated). 'listing delayed' or 'no hack found' is NOT a real catalyst."""
+    real, neg = [], []
+    for name, rx in _CAT_RX.items():
+        plain = flipped = 0
+        for i in items or []:
+            t = i.get("title", "")
+            for m in rx.finditer(t):
+                if is_negated(t, m.start(), m.end()):
+                    flipped += 1
+                else:
+                    plain += 1
+        if plain:
+            real.append(name)
+        elif flipped:
+            neg.append(name)
+    return real, neg
 
 
 def _ff_ttl():
@@ -6972,9 +7110,8 @@ def card_news_read(items):
     """Score coin headlines. Pure function: items = [{'title', 'description'}]."""
     text = " ".join(i.get("title", "") for i in items or [])
     pos, neg, tags_pos, tags_neg, blocked = 0.0, 0.0, [], [], False
-    for name, rx in _CAT_RX.items():
-        if not rx.search(text):
-            continue
+    real, flipped = catalyst_tags(items)
+    for name in real:
         if name in POS_TAGS:
             pos += POS_TAGS[name]
             tags_pos.append(name)
@@ -6983,6 +7120,10 @@ def card_news_read(items):
             tags_neg.append(name)
             if name in ("hack / exploit", "delisting"):
                 blocked = True
+    for name in flipped:                                   # "listing delayed", "partnership cancelled" = bad news
+        if name in POS_TAGS:
+            neg -= POS_TAGS[name] / 2
+            tags_neg.append(name + " (failed / delayed)")
     rumor = bool(items) and bool(_RUMOR_RX.search(text))
     pts = clamp(min(pos, 10) + max(neg, -10), -5, 5) * (0.5 if rumor else 1.0)
     return {"pts": pts, "pos": tags_pos, "neg": tags_neg, "blocked": blocked, "rumor": rumor,
@@ -7003,6 +7144,7 @@ def card_gather(base, tf):
             d["missing"].append(f"{t.upper()} trend")
     main = frames.get(tf)
     d["df"] = main
+    d["frames"] = frames
     d["an"] = analyze_df(main, tf) if main is not None else None
     an = d["an"]
     d["price"] = tk.get("price") or (an["price"] if an else None)
@@ -7306,7 +7448,12 @@ def card_html(d, r, compact=False):
     L = [f"<b>{esc(base)}/USDT</b>", f"<b>{ACTION_HEAD[act]}</b>", "",
          f"<b>{esc(fmt_price(price))}</b>",
          f"{esc(fmt_pct(tk.get('change_24h')))} · 24-hour change  ({esc(tf.upper())} analysis, "
-         f"{'Spot' if mode == 'spot' else 'Futures'} mode)", ""]
+         f"{'Spot' if mode == 'spot' else 'Futures'} mode)"]
+    if r.get("verdict"):
+        L.append(f"Verdict for the {esc(tf.upper())} chart · valid until {esc(fmt_verdict_time(r['verdict']['valid_until']))}")
+        sv = r["verdict"]["sources"]
+        L.append(f"Checks: indicators → {esc(sv.get('indicators') or 'n/a')} | structure → {esc(sv.get('structure') or 'n/a')}")
+    L.append("")
 
     spread_txt = "n/a" if d.get("spread") is None else format(d["spread"], ".3f") + "%"
     L += [B("1. Market overview"),
@@ -7402,9 +7549,12 @@ def card_html(d, r, compact=False):
         L.append("- Missing data (counted as neutral): " + esc(", ".join(r["missing"][:4])))
     L.append("")
     if act == "NO TRADE":
-        L.append("<b>Overall confidence</b>\nn/a (blocked)")
+        L.append("<b>Signal agreement</b>\nn/a (blocked)")
+    elif act in ("BUY", "SELL"):
+        bar = smc.agreement_bar(r["confidence"]) if smc else ""
+        L.append(f"<b>Signal agreement</b>\n{r['confidence']}/100 {bar}\n<i>How strongly our checks point the same way - not the chance of winning.</i>")
     else:
-        L.append(f"<b>{'Overall confidence' if act in ('BUY', 'SELL') else 'Setup strength'}</b>\n{r['confidence']}/100")
+        L.append(f"<b>Signal agreement</b>\nnone yet (indicator strength {r['confidence']}/100)")
     L += ["", "<i>Information only - no orders are placed. Not financial advice.</i>"]
     return "\n".join(L)
 
@@ -7418,13 +7568,109 @@ def card_buttons(base, tf, selected):
         [{"text": f"🎯 Follow {base} (main report & signals)", "callback_data": f"cc:follow:{base}"}]]}
 
 
+# ============================================================
+# ONE FINAL VERDICT - reports, chart analysis, coin cards and Pro Data all show this same object.
+# BUY / SELL only when the indicator engine (card_decide) AND the market-structure engine (smc) agree;
+# safety blockers always win; everything else is WAIT. Each verdict carries its timeframe and a valid-until time.
+# ============================================================
+
+VERDICT_CACHE = {}
+VERDICT_TTL = 120
+_OHLCV = ["time", "open", "high", "low", "close", "volume"]
+
+
+def fmt_verdict_time(ts):
+    return fmt_local(datetime.fromtimestamp(ts, timezone.utc), "%d %b %H:%M")
+
+
+def structure_for_card(d):
+    """Market-structure read built from the SAME candles the card already downloaded (no extra requests)."""
+    if smc is None or d.get("df") is None:
+        return None
+    try:
+        main = d["df"].iloc[:-1][_OHLCV]
+        dfs = {t: f.iloc[:-1][_OHLCV] for t, f in (d.get("frames") or {}).items() if f is not None and len(f) > 40}
+        return smc.structure_view(main, dfs)
+    except Exception:
+        traceback.print_exc()
+        return None
+
+
+def make_verdict(d, r):
+    if smc is None:
+        return None
+    v = smc.merge_verdict(r, structure_for_card(d), d["tf"], now=time.time(), mode=r["mode"], coin=d["base"],
+                          event=d.get("event"))
+    if v["action"] in ("BUY", "SELL"):
+        v["counter_trend"] = _counter_trend(d, v["action"])
+    return v
+
+
+def apply_verdict(r, v):
+    """Copy of the card result with the final verdict applied (action, plan, needs, agreement)."""
+    if not v:
+        return r
+    r2 = dict(r, verdict=v, action=v["action"], agreement=v["agreement"])
+    if v["action"] in ("BUY", "SELL"):
+        r2["confidence"] = v["agreement"]
+    else:
+        r2["plan"] = None
+        r2["needs"] = list(dict.fromkeys(list(v["needs"]) + list(r.get("needs") or [])))
+        r2["blockers"] = list(v["blockers"]) or list(r.get("blockers") or [])
+        if v["action"] == "NO TRADE":
+            r2["confidence"] = 0
+    return r2
+
+
+def get_verdict(state, base, tf, use_cache=True):
+    """(verdict, card_data, card_result) for one coin and timeframe, cached for 2 minutes.
+    Everything that shows a buy / sell / wait call goes through here."""
+    c = card_cfg(state)
+    key = (base, tf, c["mode"])
+    hit = VERDICT_CACHE.get(key)
+    if use_cache and hit and time.time() - hit["ts"] < VERDICT_TTL:
+        return hit["v"], hit["d"], hit["r"]
+    d = card_gather(base, tf)
+    if d.get("an") is None and not d.get("price"):
+        return None, d, None
+    r = card_decide(d, c["mode"], state.get("account", ACCOUNT_DEFAULT), state.get("risk_pct", RISK_PCT_DEFAULT))
+    v = make_verdict(d, r)
+    r2 = apply_verdict(r, v)
+    VERDICT_CACHE[key] = {"ts": time.time(), "v": v, "d": d, "r": r2}
+    if len(VERDICT_CACHE) > 40:
+        for k in sorted(VERDICT_CACHE, key=lambda k: VERDICT_CACHE[k]["ts"])[:10]:
+            VERDICT_CACHE.pop(k, None)
+    return v, d, r2
+
+
+def verdict_html(v):
+    """Compact verdict block for HTML messages (chart analysis)."""
+    if not v:
+        return ""
+    s = (v.get("sources") or {})
+    L = [f"🧭 <b>FINAL VERDICT: {esc(v['action'])}</b> · {esc(v['tf'])} chart",
+         f"Valid until {esc(fmt_verdict_time(v['valid_until']))} - check again after that."]
+    if v["action"] in ("BUY", "SELL"):
+        L.append(f"Signal agreement {v['agreement']}/100 {smc.agreement_bar(v['agreement'])} "
+                 "<i>(how strongly our checks agree - not a win chance)</i>")
+    elif v["action"] == "WAIT":
+        L.append("Signal agreement: none yet - our checks do not point the same way.")
+    elif v.get("blockers"):
+        L.append("Blocked: " + esc("; ".join(v["blockers"][:2])))
+    if s.get("indicators") or s.get("structure"):
+        L.append(f"Checks: indicators → {esc(s.get('indicators') or 'n/a')} | structure → {esc(s.get('structure') or 'n/a')}")
+    return "\n".join(L)
+
+
 def build_coin_card(state, base, tf, track=True):
-    """Gather -> decide -> format. Returns (html, result) or (None, None) if the coin has no data."""
+    """Gather -> decide -> final verdict -> format. Returns (html, result) or (None, None) if the coin has no data."""
     c = card_cfg(state)
     d = card_gather(base, tf)
     if d.get("an") is None and not d.get("price"):
         return None, None
     r = card_decide(d, c["mode"], state.get("account", ACCOUNT_DEFAULT), state.get("risk_pct", RISK_PCT_DEFAULT))
+    r = apply_verdict(r, make_verdict(d, r))
+    VERDICT_CACHE[(base, tf, c["mode"])] = {"ts": time.time(), "v": r.get("verdict"), "d": d, "r": r}
     html_text = card_html(d, r)
     if len(html_text) > 3850:
         html_text = card_html(d, r, compact=True)
@@ -7448,9 +7694,23 @@ def log_card_signal(state, d, r):
     sg = {"id": c["seq"], "base": d["base"], "tf": d["tf"], "action": r["action"], "dir": p["dir"],
           "entry": p["entry"], "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"], "rr1": p["rr1"], "rr2": p["rr2"],
           "ts": time.time(), "seen": int(time.time() * 1000), "status": "open", "closed": False,
-          "confidence": r["confidence"], "score": round(r["score"], 1), "mode": r["mode"]}
+          "confidence": r["confidence"], "agreement": r["confidence"], "score": round(r["score"], 1), "mode": r["mode"],
+          "reasons": _signal_reasons(r), "valid_until": (r.get("verdict") or {}).get("valid_until"),
+          "counter_trend": _counter_trend(d, r["action"])}
     c["signals"].append(sg)
     return sg
+
+
+def _signal_reasons(r):
+    v = r.get("verdict") or {}
+    return list(v.get("reasons") or (r["pro"] if r["action"] == "BUY" else r["con"]))[:3]
+
+
+def _counter_trend(d, action):
+    """True when the 4h or daily trend pointed the other way at signal time."""
+    bad = BEAR_TRENDS if action == "BUY" else BULL_TRENDS
+    tr = d.get("trends") or {}
+    return tr.get("4h") in bad or tr.get("1d") == ("BEARISH" if action == "BUY" else "BULLISH")
 
 
 def advance_card_signal(sg, rows, now=None):
@@ -7462,6 +7722,8 @@ def advance_card_signal(sg, rows, now=None):
             continue
         sg["seen"] = t_ms
         worst, best = (lo, hi) if dr > 0 else (hi, lo)
+        if risk > 0:
+            sg["mae"] = min(sg.get("mae", 0.0), (worst - sg["entry"]) * dr / risk)
         hit = (lambda lvl, w=worst: w <= lvl) if dr > 0 else (lambda lvl, w=worst: w >= lvl)
         reach = (lambda lvl, b=best: b >= lvl) if dr > 0 else (lambda lvl, b=best: b <= lvl)
         if sg["status"] == "open":
@@ -7476,7 +7738,46 @@ def advance_card_signal(sg, rows, now=None):
                 return _close_sig(sg, "tp1_be", 0.5 * sg["rr1"])
             if reach(sg["tp2"]):
                 return _close_sig(sg, "tp2", 0.5 * sg["rr1"] + 0.5 * sg["rr2"])
+        if risk > 0:                                         # best move counts only if the candle did not stop us out
+            sg["mfe"] = max(sg.get("mfe", 0.0), (best - sg["entry"]) * dr / risk)
     return sg
+
+
+def _dur_text(sec):
+    m = int(max(sec, 0) // 60)
+    return f"{m} min" if m < 90 else f"{m / 60:.1f} h" if m < 2880 else f"{m / 1440:.1f} days"
+
+
+def story_lines(outcome, r, mfe, mae, dur_s, reasons=None, counter=False, tp1=None, entry=None, last=None):
+    """Plain-words account of how a finished signal went and why. outcome: stop / tp2 / tp1_be / expired / missed."""
+    mfe, mae = mfe or 0.0, mae or 0.0
+    L = []
+    if outcome == "stop":
+        L.append(f"What happened: price moved against the idea and hit the stop after {_dur_text(dur_s)}.")
+        if mfe < 0.3:
+            L.append(f"It never really worked - the best move in our favour was only {mfe:+.1f}R.")
+        elif mfe >= 1.0:
+            L.append(f"It first went {mfe:+.1f}R in our favour, then reversed all the way. Taking half profit at target 1 is what limits this.")
+        else:
+            L.append(f"It moved {mfe:+.1f}R in our favour first, then turned around before reaching target 1.")
+    elif outcome == "tp2":
+        L.append(f"What happened: price reached both targets in {_dur_text(dur_s)}. The idea worked.")
+        if mae <= -0.6:
+            L.append(f"It was not smooth: it dipped {mae:.1f}R against us first - the stop had to be respected.")
+    elif outcome == "tp1_be":
+        L.append(f"What happened: target 1 was reached after part of the move, then price came back to the entry and the rest closed at no loss ({_dur_text(dur_s)} in total).")
+    elif outcome == "expired":
+        L.append(f"What happened: neither the stop nor a target was hit within {_dur_text(dur_s)}, so the idea timed out. "
+                 f"Best move in our favour {mfe:+.1f}R, worst {mae:+.1f}R.")
+    elif outcome == "missed":
+        L.append("What happened: price ran to target 1 without ever filling the entry, so no trade was taken.")
+    if reasons:
+        L.append("Why we gave it: " + "; ".join(str(x) for x in reasons[:2]) + ".")
+    if counter and outcome in ("stop", "expired"):
+        L.append("Warning sign at the time: a higher timeframe was pointing the other way.")
+    if outcome == "stop" and not counter and mfe < 0.3:
+        L.append("Lesson: the entry came too early or the level was weak. One result is not proof - judge the whole record.")
+    return L
 
 
 def _close_sig(sg, outcome, r, now=None):
@@ -7485,8 +7786,67 @@ def _close_sig(sg, outcome, r, now=None):
 
 
 def track_card_signals(state):
-    c = card_cfg(state)
+    """Follow every open coin-card signal AND every saved Pro Data idea until it ends."""
+    _track_signal_list(card_cfg(state)["signals"])
+    _track_signal_list(pro_cfg(state)["signals"])
+
+
+def pro_cfg(state):
+    c = state.setdefault("pro_ideas", {})
+    c.setdefault("signals", [])
+    c.setdefault("seq", 0)
+    return c
+
+
+def log_pro_idea(state, v):
+    """Save the Sheet's verdict when it is a BUY / SELL with a plan, so we can see later whether it worked."""
+    p = (v or {}).get("plan")
+    if not v or v["action"] not in ("BUY", "SELL") or not p:
+        return None
+    c = pro_cfg(state)
     for sg in c["signals"]:
+        if not sg.get("closed") and sg["base"] == v["coin"] and sg["tf"] == v["tf"] and sg["action"] == v["action"]:
+            return None
+    risk = abs(p["entry"] - p["stop"])
+    if risk <= 0:
+        return None
+    c["seq"] += 1
+    sg = {"id": c["seq"], "source": "pro", "base": v["coin"], "tf": v["tf"], "action": v["action"], "dir": p["dir"],
+          "entry": p["entry"], "stop": p["stop"], "tp1": p["tp1"], "tp2": p["tp2"],
+          "rr1": p.get("rr1") or abs(p["tp1"] - p["entry"]) / risk, "rr2": p.get("rr2") or abs(p["tp2"] - p["entry"]) / risk,
+          "ts": time.time(), "seen": int(time.time() * 1000), "status": "open", "closed": False,
+          "agreement": v["agreement"], "confidence": v["agreement"], "score": v.get("score"), "mode": v["mode"],
+          "reasons": list(v.get("reasons") or [])[:3], "valid_until": v["valid_until"], "counter_trend": bool(v.get("counter_trend"))}
+    c["signals"].append(sg)
+    return sg
+
+
+def pro_ideas_text(state):
+    sigs = pro_cfg(state)["signals"]
+    if not sigs:
+        return ("🧪 <b>PRO DATA IDEAS</b>\nNo ideas saved yet. Every BUY / SELL verdict shown on the 🧠 Sheet (with levels) is saved and "
+                "followed here until it hits the stop or a target.")
+    closed = [x for x in sigs if x.get("closed")]
+    wins = [x for x in closed if x["r"] > 0]
+    avg = sum(x["r"] for x in closed) / len(closed) if closed else 0
+    L = ["🧪 <b>PRO DATA IDEAS - DID THEY WORK?</b>", "<i>Paper-tracked: stop first, half off at target 1, stop to entry.</i>", "",
+         f"{len(sigs)} ideas | {len(sigs) - len(closed)} open | win rate " + (f"{len(wins) / len(closed) * 100:.0f}%" if closed else "-")
+         + f" | avg {avg:+.2f}R | total {sum(x['r'] for x in closed):+.1f}R", ""]
+    for tf in sorted({x["tf"] for x in sigs}):
+        cl = [x for x in closed if x["tf"] == tf]
+        if cl:
+            L.append(f"{esc(tf)} charts: {len(cl)} closed, win rate {sum(1 for x in cl if x['r'] > 0) / len(cl) * 100:.0f}%, "
+                     f"avg {sum(x['r'] for x in cl) / len(cl):+.2f}R")
+    L += ["", "<b>Latest</b>"]
+    for x in sigs[-6:][::-1]:
+        res = f"{x['r']:+.2f}R ({x['outcome']})" if x.get("closed") else f"open ({x['status']})"
+        L.append(f"#{x['id']} {esc(x['base'])} {x['action']} {esc(x['tf'])} @ {esc(fmt_price(x['entry']))} → {esc(res)}")
+    L += ["", "<i>Judge it after 30+ closed ideas; a few results prove nothing. Signal agreement is not a win chance.</i>"]
+    return "\n".join(L)
+
+
+def _track_signal_list(signals):
+    for sg in signals:
         if sg.get("closed"):
             continue
         try:
@@ -7507,13 +7867,16 @@ def track_card_signals(state):
 
 
 def card_signal_update_text(sg):
-    name = f"{sg['base']}/USDT {sg['action']} ({sg['tf']})"
+    name = f"{'🧠 Pro idea · ' if sg.get('source') == 'pro' else ''}{sg['base']}/USDT {sg['action']} ({sg['tf']})"
     if not sg.get("closed"):
         return f"🎯 <b>{esc(name)}</b>: TP1 reached ({esc(fmt_price(sg['tp1']))}). Half closed, stop moves to entry."
     icon = "✅" if sg["r"] > 0 else "❌" if sg["r"] < 0 else "➖"
     why = {"stop": "stop-loss hit", "tp2": "take-profit 2 reached", "tp1_be": "TP1 taken, then stopped at entry",
            "expired": "expired (closed at market)"}[sg["outcome"]]
-    return f"{icon} <b>{esc(name)}</b> closed: {esc(why)} → <b>{sg['r']:+.2f}R</b>"
+    story = story_lines(sg["outcome"], sg["r"], sg.get("mfe"), sg.get("mae"), sg.get("closed_ts", time.time()) - sg["ts"],
+                        sg.get("reasons"), sg.get("counter_trend"))
+    return (f"{icon} <b>{esc(name)}</b> closed: {esc(why)} → <b>{sg['r']:+.2f}R</b>"
+            + ("\n" + "\n".join(esc(x) for x in story) if story else ""))
 
 
 def card_stats_text(state):
@@ -7785,12 +8148,21 @@ def check_coin_cards(state):
         if not r:
             continue
         prev, c["last_action"][base] = c["last_action"].get(base), r["action"]
+        now_price = None
+        now_price = ((TICKERS.get("data") or {}).get(base) or {}).get("price")      # cached value only, no new request
         if r["action"] in ("BUY", "SELL") and prev != r["action"]:
+            c.setdefault("last_alert", {})[base] = {"ts": time.time(), "price": now_price, "action": r["action"]}
             tg_send_html("🔔 <b>SIGNAL ALERT</b>\n" + localize(html_text, state), card_buttons(base, c["tf"], True), level="normal")
         elif prev in ("BUY", "SELL") and r["action"] not in ("BUY", "SELL"):
             why = "; ".join(r["blockers"] or r["needs"])[:300]
-            tg_send_html(f"⚪ <b>{esc(base)}/USDT</b>: {esc(prev)} setup is no longer valid - now <b>{esc(r['action'])}</b>."
-                         f"\n{esc(why)}", card_buttons(base, c["tf"], True), level="low")
+            la = (c.get("last_alert") or {}).pop(base, None)
+            moved = ""
+            if la and la.get("price") and now_price:
+                chg = (now_price - la["price"]) / la["price"] * 100 * (1 if prev == "BUY" else -1)
+                moved = (f"\nSince the alert ({_dur_text(time.time() - la['ts'])} ago) price moved {chg:+.1f}% "
+                         f"{'in' if chg >= 0 else 'against'} the idea.")
+            tg_send_html(f"⚪ <b>{esc(base)}/USDT</b>: {esc(prev)} setup is no longer valid (the verdict ended) - now <b>{esc(r['action'])}</b>."
+                         f"{esc(moved)}\nWhy it changed: {esc(why)}", card_buttons(base, c["tf"], True), level="low")
 
 
 # ============================================================
@@ -7806,7 +8178,8 @@ HELP_TEXT = (
     "/smc - order blocks, fair value gaps, premium/discount, OTE, confluence\n"
     "/flow - CVD, volume profile + POC, absorption/exhaustion, order book, market vs limit cost\n"
     "/perp - funding, open interest, long/short ratio, liquidation cascades, combined read\n"
-    "/mtf - multi-timeframe, regime, Fibonacci, anchored VWAP, ATR\n/pro - one-screen sheet of all of it\n"
+    "/mtf - multi-timeframe, regime, Fibonacci, anchored VWAP, ATR\n/pro - the Sheet: the ONE final verdict (BUY / SELL / WAIT) with timeframe and valid-until time\n"
+    "These pages only explain the chart (English + Urdu). /ideas shows whether past Sheet ideas worked.\n"
     "🧮 RISK TOOLS: /size /rr /expectancy /drawdown /ruin /leverage (type a command for an example)\n\n"
     "ASK ME (just type):\n"
     "• which coin may break out?\n• analyze SOL on 15m\n• why did DOGE pump today?\n"
@@ -7891,7 +8264,7 @@ def handle_command(state, cmd, args):
     elif cmd in ("/size", "/rr", "/expectancy", "/drawdown", "/ruin", "/leverage"):
         cmd_risk_tool(state, cmd[1:], args)
     elif cmd == "/menu":
-        send("👇 Menu buttons are at the bottom of the chat. Tap 🔎 Analyze coin to pick a coin.", menu_markup())
+        send("👇 Three buttons at the bottom: 🟢 Now (what to do), 🔍 Why (the reasons), 📚 Learn (words, risk tools, help).", menu_markup())
     elif cmd == "/help":
         send(HELP_TEXT, menu_markup())
     elif cmd == "/report":
@@ -7951,6 +8324,8 @@ def handle_command(state, cmd, args):
         cmd_follow(state, args)
     elif cmd == "/cardstats":
         tg_send_html(card_stats_text(state), None, level="normal")
+    elif cmd == "/ideas":
+        tg_send_html(pro_ideas_text(state), None, level="normal")
     elif cmd in ("/analyze", "/ta"):
         cmd_analyze(state, args)
     elif cmd == "/scan":
@@ -8033,6 +8408,10 @@ def handle_update(state, u):
             handle_settings_callback(state, cq)
         elif data.startswith("pro:"):
             handle_pro_callback(state, cq)
+        elif data.startswith("mn:"):
+            act = MENU_ACTIONS.get(data[3:])
+            if act:
+                run_menu_action(state, act)
         elif data.startswith("anx:"):
             handle_analysis_toggle(state, cq)
         elif data.startswith("set:"):
@@ -8396,13 +8775,19 @@ def run_bot(state, deadline, restart=False):
                 bias = calculate_bias(tech, futures, cross, news, fng, crowd)
                 levels = scenario_levels(tech, live_price)
                 cd_min = max(0.0, (state.get("cooldown_until", 0) - time.time()) / 60)
+                verdict = None
+                try:
+                    verdict = get_verdict(state, focus_base(), "1h")[0]
+                except Exception:
+                    traceback.print_exc()
                 plan = build_trade_plan(bias, tech, levels, events,
                                         account=state["account"], risk_pct=state["risk_pct"],
                                         cooldown_min=cd_min, paused=state.get("paused", False),
-                                        guard_text=check_risk_guard(state))
+                                        guard_text=check_risk_guard(state),
+                                        verdict=verdict if verdict is not None else ({"action": "UNKNOWN"} if smc is not None else None))
                 CTX.update(ticker=ticker, tech=tech, futures=futures, cross=cross,
                            news=news, events=events, bias=bias, levels=levels,
-                           plan=plan, fng=fng, crowd=crowd, glob=glob, options=opts,
+                           plan=plan, verdict=verdict, fng=fng, crowd=crowd, glob=glob, options=opts,
                            keylevels=get_key_levels())
 
                 manage_active_trade(state, live_price)
