@@ -4374,6 +4374,14 @@ def handle_text(state, text):
     if key in MENU_ACTIONS and len(t) <= 24:
         run_menu_action(state, MENU_ACTIONS[key])
         return
+    asked = state.get("top20_wait")
+    if asked and time.time() - asked < 600:                  # answer to the budget question
+        if read_budget(t) is not None:
+            cmd_top20(state, [t])
+            return
+        if re.fullmatch(r"[\d.,\s]+[a-zA-Z$]{0,5}", t):
+            send("Please send the amount in USDT, at least 10. Example: 200")
+            return
     if _TOP20_RX.search(low):
         cmd_top20(state)
         return
@@ -8279,9 +8287,20 @@ def _long_news(base):
     return [i for i in items if any(re.search(rf"\b{re.escape(k)}\b", i["title"].lower()) for k in keys)][:8]
 
 
+def binance_tickers():
+    """Binance spot USDT pairs ONLY (no OKX fallback). Empty if Binance cannot be reached."""
+    for host in BINANCE_SPOT_HOSTS:
+        d = http_json(host + "/api/v3/ticker/24hr", timeout=20)
+        if isinstance(d, list) and d:
+            return {r["symbol"][:-4]: {"price": safe_float(r.get("lastPrice")),
+                                       "quote_vol": safe_float(r.get("quoteVolume"))}
+                    for r in d if str(r.get("symbol", "")).endswith("USDT")}
+    return {}
+
+
 def build_top20(progress=None):
     """Returns (rows, btc_metrics) or None when market data cannot be loaded."""
-    tk = refresh_tickers()
+    tk = binance_tickers()
     btc = outlook.metrics(_daily_closed("BTCUSDT"))
     if not tk or not btc:
         return None
@@ -8305,7 +8324,7 @@ def build_top20(progress=None):
         total, why, risks = outlook.score(
             base, m, btc, [(t, POS_TAGS[t]) for t in real if t in POS_TAGS],
             [(t, NEG_TAGS[t]) for t in real if t in NEG_TAGS])
-        rows.append({"coin": base, "price": price, "score": total, "why": why, "risks": risks,
+        rows.append({"coin": base, "price": price, "sigma": m["sigma"], "score": total, "why": why, "risks": risks,
                      "levels": outlook.ranges(price, m), "verdict": outlook.verdict(total, price, m, btc),
                      "headline": news[0]["title"][:110] if news else None})
         if progress:
@@ -8351,17 +8370,50 @@ def top20_messages(rows, btc):
     return out
 
 
-def cmd_top20(state):
+def budget_message(rows, btc, budget):
+    plan, cash = outlook.allocate(rows, budget, btc)
+    text = f"💰 <b>YOUR SPOT PLAN - budget {budget:,.2f} USDT (Binance)</b>\n"
+    if not plan:
+        return text + ("\nNo buy right now: either no coin qualifies or the budget is too small "
+                       "for a 10 USDT order. Keep your USDT and check again later.")
+    for x in plan:
+        text += (f"\n<b>{esc(x['coin'])}</b>: {x['usd']:,.2f} USDT ≈ {x['qty']:.6g} coins at {fmt_price(x['price'])}\n"
+                 f"Exit if daily close below {fmt_price(x['stop'])} (loss about {x['loss']:,.2f} USDT)\n")
+    text += (f"\n<b>Keep as cash:</b> {cash:,.2f} USDT"
+             f"\n<b>Total loss if every exit is hit:</b> about {sum(x['loss'] for x in plan):,.2f} USDT. "
+             "A sudden crash can lose more."
+             "\n\nBuy in 2-3 parts where each part is above Binance's minimum order. "
+             "This is a rule-based split, not financial advice, and profit is not guaranteed.")
+    return text
+
+
+def ask_budget(state):
+    state["top20_wait"] = time.time()
+    send("💰 How much do you want to invest in spot? Send the amount in USDT, for example: 200")
+
+
+def read_budget(text):
+    v = parse_number(re.sub(r"(?i)usdt|usd|\$", "", str(text)).strip())
+    return v if v is not None and 10 <= v <= 100_000_000 else None
+
+
+def cmd_top20(state, args=None):
+    budget = read_budget(" ".join(args)) if args else None
+    if budget is None:
+        ask_budget(state)
+        return
+    state.pop("top20_wait", None)
     prog = Progress("🗓 Building the 2-month top 20 (takes a few minutes)")
     try:
         result = build_top20(prog.update)
     finally:
         prog.finish()
     if not result or not result[0]:
-        send("😕 Couldn't load enough coin data. Try /top20 again in a few minutes (see /health).")
+        send("😕 Couldn't load Binance data right now. Try /top20 again in a few minutes (see /health).")
         return
     for msg in top20_messages(*result):
         tg_send_html(localize(msg, state), None, level="normal")
+    tg_send_html(localize(budget_message(*result, budget), state), None, level="normal")
 
 
 def handle_command(state, cmd, args):
@@ -8442,7 +8494,7 @@ def handle_command(state, cmd, args):
     elif cmd == "/scan":
         cmd_scan(state)
     elif cmd == "/top20":
-        cmd_top20(state)
+        cmd_top20(state, args)
     elif cmd in ("/scanstats", "/paper"):
         tg_send_html(scan_stats_text(state), None, level="normal")
     elif cmd == "/digest":
