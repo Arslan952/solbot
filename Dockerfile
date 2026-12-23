@@ -6,7 +6,7 @@ RUN useradd --create-home --uid 10001 botuser && mkdir -p /data && chown botuser
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY bot.py smc.py ./
+COPY bot.py smc.py outlook.py ./
 
 # Always-on mode: run for a year, then the container restarts it (state lives in /data)
 ENV RUN_SECONDS=31536000 \
