@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 import requests
 
+import outlook
 try:
     import smc                      # shared analysis engine (structure, liquidity, order flow, perps, risk maths)
 except ImportError:                 # keep the bot alive; the /structure, /smc ... commands will say what is missing
@@ -2903,7 +2904,7 @@ BOT_COMMANDS = [
     ("leverage", "Liquidation price calculator"),
     ("settings", "Change settings with buttons"),
     ("brief", "Morning brief: coins to go up / dump"), ("dump", "Coins at risk of dumping"),
-    ("morning", "Morning brief time /morning 07:30"), ("report", "Market card now"), ("scan", "Coins that may break out (technical + news)"),
+    ("morning", "Morning brief time /morning 07:30"), ("report", "Market card now"), ("top20", "Top 20 coins: 2-month spot outlook"), ("scan", "Coins that may break out (technical + news)"),
     ("analyze", "Chart analysis /analyze SOL 15m"), ("why", "Why did a coin pump/dump? /why SOL"),
     ("coin", "Quick analysis of any coin /coin SOL"), ("movers", "Top gainers and losers"),
     ("weekend", "Weekend / market-closed outlook"), ("plan", "Today's plan"),
@@ -4372,6 +4373,9 @@ def handle_text(state, text):
     key = re.sub(r"[^A-Za-z ]", "", t).strip().lower()           # button labels, emoji-proof
     if key in MENU_ACTIONS and len(t) <= 24:
         run_menu_action(state, MENU_ACTIONS[key])
+        return
+    if _TOP20_RX.search(low):
+        cmd_top20(state)
         return
     if _BRIEF_RX.search(low) or (re.search(r"\bpump", low) and re.search(r"\bdump", low)
                                  and re.search(r"\b(coin|coins|crypto|today|morning)\b", low)):
@@ -6185,6 +6189,10 @@ def cmd_dump(state):
 
 
 _ANALYZE_RX = re.compile(r"\b(analy[sz]e|analysis|chart|technical|support|resistance)\b", re.I)
+
+
+_TOP20_RX = re.compile(r"\btop[ -]?20\b|\b(2|two)[ -]months?\b.{0,40}\b(coins?|pump|buy)\b|"
+                       r"\b(coins?|pump|buy)\b.{0,60}\b(2|two)[ -]months?\b", re.I)
 
 
 _SCAN_RX = re.compile(r"((which|what|any|best|top).{0,25}(coin|coins|crypto|token|tokens|altcoin|altcoins).{0,40}"
@@ -8181,6 +8189,7 @@ HELP_TEXT = (
     "/mtf - multi-timeframe, regime, Fibonacci, anchored VWAP, ATR\n/pro - the Sheet: the ONE final verdict (BUY / SELL / WAIT) with timeframe and valid-until time\n"
     "These pages only explain the chart (English + Urdu). /ideas shows whether past Sheet ideas worked.\n"
     "🧮 RISK TOOLS: /size /rr /expectancy /drawdown /ruin /leverage (type a command for an example)\n\n"
+    "/top20 - 20 coins ranked for the next 2 months (spot), with price ranges and risks\n\n"
     "ASK ME (just type):\n"
     "• which coin may break out?\n• analyze SOL on 15m\n• why did DOGE pump today?\n"
     "• weekend outlook\n• top movers\n\n"
@@ -8251,6 +8260,108 @@ def cmd_status(state):
     if t:
         lines += [""] + active_trade_lines(t, price)
     send("\n".join(lines))
+
+
+# ============================================================
+# TOP 20 - 2 MONTH SPOT OUTLOOK  (maths lives in outlook.py)
+# ============================================================
+
+def _daily_closed(symbol):
+    df = get_klines("1d", 260, symbol)
+    return df.iloc[:-1] if len(df) > 1 else df          # drop today's unfinished candle
+
+
+def _long_news(base):
+    name = COIN_NAMES.get(base) or f"{base} token"
+    q = quote(f"{name} crypto when:14d")
+    items = parse_rss(f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US%3Aen", "Coin")
+    keys = [base.lower()] + [w.lower() for w in name.split() if len(w) > 3 and w != "token"]
+    return [i for i in items if any(re.search(rf"\b{re.escape(k)}\b", i["title"].lower()) for k in keys)][:8]
+
+
+def build_top20(progress=None):
+    """Returns (rows, btc_metrics) or None when market data cannot be loaded."""
+    tk = refresh_tickers()
+    btc = outlook.metrics(_daily_closed("BTCUSDT"))
+    if not tk or not btc:
+        return None
+    universe = [(b, v) for b, v in tk.items()
+                if b not in EXCLUDE and b not in outlook.PEGGED and v.get("price")
+                and (v.get("quote_vol") or 0) >= 5_000_000]
+    universe.sort(key=lambda kv: -kv[1]["quote_vol"])
+    universe = universe[:80]
+    found = []
+    for n, (base, v) in enumerate(universe, 1):
+        m = outlook.metrics(_daily_closed(base + "USDT"))
+        if m:
+            found.append((outlook.score(base, m, btc)[0], base, v["price"], m))
+        if progress:
+            progress(n, len(universe), "Reading daily charts")
+    found.sort(key=lambda x: -x[0])
+    rows = []
+    for n, (_, base, price, m) in enumerate(found[:30], 1):     # news only for the best 30
+        news = _long_news(base)
+        real, _neg = catalyst_tags(news)
+        total, why, risks = outlook.score(
+            base, m, btc, [(t, POS_TAGS[t]) for t in real if t in POS_TAGS],
+            [(t, NEG_TAGS[t]) for t in real if t in NEG_TAGS])
+        rows.append({"coin": base, "price": price, "score": total, "why": why, "risks": risks,
+                     "levels": outlook.ranges(price, m), "verdict": outlook.verdict(total, price, m, btc),
+                     "headline": news[0]["title"][:110] if news else None})
+        if progress:
+            progress(n, min(30, len(found)), "Checking news")
+    rows.sort(key=lambda r: -r["score"])
+    return rows[:20], btc
+
+
+def top20_messages(rows, btc):
+    """Telegram HTML messages, each safely under the 4096 limit."""
+    mood = ("BTC is BELOW its 50-day average: most coins fall if BTC falls. Keep cash back."
+            if btc["close"] < btc["ema50"] else "BTC is above its 50-day average.")
+    if btc["ema200"] and btc["close"] < btc["ema200"]:
+        mood += " The long-term trend is still down."
+    head = ("🗓 <b>TOP 20 - next 2 months (spot)</b>\n" + esc(mood) +
+            "\n<i>Ranked by conditions today. Nobody can know which coin will pump. Ranges are typical "
+            "60-day moves, not targets or promises. Not financial advice.</i>")
+    best = [r["coin"] for r in rows if not r["verdict"].startswith("WATCH")][:5]
+    head += ("\n\n<b>Spot shortlist:</b> " + ", ".join(best)) if best else \
+        "\n\n<b>No coin qualifies for a spot buy right now. Waiting is a valid choice.</b>"
+    out = [head]
+    for i, r in enumerate(rows, 1):
+        lv, p = r["levels"], r["price"]
+        def pct(x):
+            return f"{(x / p - 1) * 100:+.0f}%"
+        text = (f"<b>{i}. {esc(r['coin'])}</b>  score {r['score']}/100\n"
+                f"<b>{esc(r['verdict'])}</b>\n"
+                f"Price now: {fmt_price(p)}\n"
+                f"If it goes well: up to {fmt_price(lv['bull'])} ({pct(lv['bull'])})\n"
+                f"If sideways: {fmt_price(lv['flat_low'])} - {fmt_price(lv['flat_high'])}\n"
+                f"If it goes badly: {fmt_price(lv['bear'])} ({pct(lv['bear'])}) or worse\n"
+                f"Exit if daily close below: {fmt_price(lv['stop'])} ({pct(lv['stop'])})\n")
+        if lv["resistance"]:
+            text += f"Resistance on the way: {fmt_price(lv['resistance'])}\n"
+        text += "Why: " + esc("; ".join(r["why"][:4]) or "no strong reason") + "\n"
+        text += "Risks: " + esc("; ".join(r["risks"][:3]) or "market-wide fall, bad news")
+        if r["headline"]:
+            text += "\nLatest headline: " + esc(r["headline"])
+        if len(out[-1]) + len(text) + 2 > 3800:
+            out.append(text)
+        else:
+            out[-1] += "\n\n" + text
+    return out
+
+
+def cmd_top20(state):
+    prog = Progress("🗓 Building the 2-month top 20 (takes a few minutes)")
+    try:
+        result = build_top20(prog.update)
+    finally:
+        prog.finish()
+    if not result or not result[0]:
+        send("😕 Couldn't load enough coin data. Try /top20 again in a few minutes (see /health).")
+        return
+    for msg in top20_messages(*result):
+        tg_send_html(localize(msg, state), None, level="normal")
 
 
 def handle_command(state, cmd, args):
@@ -8330,6 +8441,8 @@ def handle_command(state, cmd, args):
         cmd_analyze(state, args)
     elif cmd == "/scan":
         cmd_scan(state)
+    elif cmd == "/top20":
+        cmd_top20(state)
     elif cmd in ("/scanstats", "/paper"):
         tg_send_html(scan_stats_text(state), None, level="normal")
     elif cmd == "/digest":
