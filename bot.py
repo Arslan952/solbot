@@ -8371,11 +8371,13 @@ def top20_messages(rows, btc):
 
 
 def budget_message(rows, btc, budget):
-    plan, cash = outlook.allocate(rows, budget, btc)
+    plan, cash, passed = outlook.allocate(rows, budget, btc)
     text = f"💰 <b>YOUR SPOT PLAN - budget {budget:,.2f} USDT (Binance)</b>\n"
     if not plan:
-        return text + ("\nNo buy right now: either no coin qualifies or the budget is too small "
-                       "for a 10 USDT order. Keep your USDT and check again later.")
+        return text + "\nNo coin data to split the budget. Try again later."
+    if not passed:
+        text += ("\n⚠️ <b>No coin passed the buy checks today. Waiting is safer.</b> If you still want to buy, "
+                 "this is a smaller, HIGHER-RISK split of the best ranked coins.\n")
     for x in plan:
         text += (f"\n<b>{esc(x['coin'])}</b>: {x['usd']:,.2f} USDT ≈ {x['qty']:.6g} coins at {fmt_price(x['price'])}\n"
                  f"Exit if daily close below {fmt_price(x['stop'])} (loss about {x['loss']:,.2f} USDT)\n")
