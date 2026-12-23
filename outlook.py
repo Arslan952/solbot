@@ -119,17 +119,28 @@ def verdict(total, price, m, btc):
 
 
 def allocate(rows, budget, btc, max_coins=5, min_order=10.0):
-    """Split a spot budget over coins that qualify. Weak BTC trend = only half is used.
-    Higher score and calmer coins get more; no coin gets over 30% of the money being used."""
-    deploy = budget * (0.5 if btc["close"] < btc["ema50"] else 0.8)
+    """Split a spot budget. Returns (plan, cash, passed). Weak BTC trend = only half is used.
+    If NO coin passes the checks, the 3 best ranked get a smaller, higher-risk split (30%), passed=False."""
     picks = [r for r in rows if not r["verdict"].startswith("WATCH")]
+    passed = bool(picks)
+    if passed:
+        share = 0.5 if btc["close"] < btc["ema50"] else 0.8
+    else:
+        picks, share, max_coins = rows, 0.3, 3
+    deploy = budget * share
+    if deploy < min_order <= budget:
+        deploy = min_order                       # smallest possible order
     picks = picks[:min(max_coins, int(deploy // min_order))]
+    if not picks:
+        return [], budget, passed
     weights = [r["score"] / r["sigma"] for r in picks]
+    amounts = [min(w / sum(weights), 0.30) * deploy for w in weights]
+    if min(amounts) < min_order:                 # small budget: equal parts, each a valid order
+        amounts = [deploy / len(picks)] * len(picks)
     plan = []
-    for r, w in zip(picks, weights):
-        usd = math.floor(min(w / sum(weights), 0.30) * deploy * 100) / 100
-        if usd >= min_order:
-            plan.append({"coin": r["coin"], "usd": usd, "qty": usd / r["price"],
-                         "price": r["price"], "stop": r["levels"]["stop"],
-                         "loss": usd * (1 - r["levels"]["stop"] / r["price"])})
-    return plan, budget - sum(x["usd"] for x in plan)
+    for r, usd in zip(picks, amounts):
+        usd = math.floor(usd * 100) / 100
+        plan.append({"coin": r["coin"], "usd": usd, "qty": usd / r["price"],
+                     "price": r["price"], "stop": r["levels"]["stop"],
+                     "loss": usd * (1 - r["levels"]["stop"] / r["price"])})
+    return plan, budget - sum(x["usd"] for x in plan), passed
