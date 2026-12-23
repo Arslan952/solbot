@@ -60,9 +60,14 @@ def test_allocation_stays_inside_budget():
     rows = [{"coin": f"C{i}", "score": 80, "sigma": 0.03, "price": 10.0, "verdict": "SPOT CANDIDATE",
              "levels": {"stop": 9.0}} for i in range(8)]
     btc = {"close": 90, "ema50": 100}
-    plan, cash = outlook.allocate(rows, 1000, btc)
+    plan, cash, _ = outlook.allocate(rows, 1000, btc)
     assert len(plan) == 5 and sum(x["usd"] for x in plan) <= 500 and cash >= 500
-    assert outlook.allocate(rows, 15, btc) == ([], 15)
+    for budget in (10, 25, 50, 200):                          # small budgets still get amounts
+        plan, cash, _ = outlook.allocate(rows, budget, btc)
+        assert plan and all(x["usd"] >= 10 for x in plan) and cash >= 0
+    weak = [dict(r, verdict="WATCH ONLY") for r in rows]
+    plan, cash, passed = outlook.allocate(weak, 200, btc)
+    assert plan and not passed and cash >= 140
 
 
 def test_binance_only_no_fallback(monkeypatch):
