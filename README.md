@@ -4,6 +4,12 @@ A Telegram bot that watches Bitcoin and the wider crypto market, explains what i
 English, finds coins with technical + news setups, and sends LONG / SHORT / WAIT setups with a public track record.
 **It never places orders. Information only. Nobody can reliably predict pumps - it shows evidence and keeps score.**
 
+## Top 20, 2-month spot outlook (`/top20`)
+Ranks up to 80 liquid USDT coins on daily trend, strength vs BTC, volume, RSI, 14 days of headlines and a short event list
+(`EVENTS` in `outlook.py`, update it by hand). Each coin shows price now, up / sideways / down ranges for 60 days, an exit level,
+reasons and risks. The ranges come from volatility: they are **not predictions**, and the score is not a win chance.
+This ranking has not been backtested.
+
 ## New in v3.9 - PRO DATA (works for any coin and timeframe)
 The maths lives in `smc.py` (keep it next to `bot.py`; it is shared with the news bot). Every command answers with live data
 and has buttons to jump to the other modules / timeframes (the same message is edited in place).
