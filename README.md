@@ -9,6 +9,8 @@ Ranks up to 80 liquid USDT coins on daily trend, strength vs BTC, volume, RSI, 1
 (`EVENTS` in `outlook.py`, update it by hand). Each coin shows price now, up / sideways / down ranges for 60 days, an exit level,
 reasons and risks. The ranges come from volatility: they are **not predictions**, and the score is not a win chance.
 This ranking has not been backtested.
+Only Binance spot coins are listed. `/top20` asks your budget in USDT (or use `/top20 500`) and shows how much per coin;
+if BTC trend is weak only half is used (otherwise 80%), at most 5 coins, max 30% of that money in one coin.
 
 ## New in v3.9 - PRO DATA (works for any coin and timeframe)
 The maths lives in `smc.py` (keep it next to `bot.py`; it is shared with the news bot). Every command answers with live data
