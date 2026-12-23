@@ -116,3 +116,20 @@ def verdict(total, price, m, btc):
     if total >= 65 and price > m["ema50"] and m["rsi"] <= 72:
         return ("SMALL SPOT BUY, in parts (BTC trend is weak)" if btc_down else "SPOT CANDIDATE, buy in parts")
     return "WATCH ONLY - wait for a better setup"
+
+
+def allocate(rows, budget, btc, max_coins=5, min_order=10.0):
+    """Split a spot budget over coins that qualify. Weak BTC trend = only half is used.
+    Higher score and calmer coins get more; no coin gets over 30% of the money being used."""
+    deploy = budget * (0.5 if btc["close"] < btc["ema50"] else 0.8)
+    picks = [r for r in rows if not r["verdict"].startswith("WATCH")]
+    picks = picks[:min(max_coins, int(deploy // min_order))]
+    weights = [r["score"] / r["sigma"] for r in picks]
+    plan = []
+    for r, w in zip(picks, weights):
+        usd = math.floor(min(w / sum(weights), 0.30) * deploy * 100) / 100
+        if usd >= min_order:
+            plan.append({"coin": r["coin"], "usd": usd, "qty": usd / r["price"],
+                         "price": r["price"], "stop": r["levels"]["stop"],
+                         "loss": usd * (1 - r["levels"]["stop"] / r["price"])})
+    return plan, budget - sum(x["usd"] for x in plan)
