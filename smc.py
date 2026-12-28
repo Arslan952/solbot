@@ -458,6 +458,109 @@ def fair_value_gaps(d, min_gap_atr=0.25, max_age=150):
     return out
 
 
+# ============================================================
+# 3b. TRADE SETUP: liquidity sweep -> break of structure -> fair value gap
+# ============================================================
+
+def find_setups(d, lookback=60, bos_within=20, left=3, right=3, scalp=False):
+    """LONG : a candle wicks under an untouched swing low and closes back above it (sweep), then a candle
+              closes above structure (BOS / CHoCH), leaving a bullish fair value gap. SHORT is the mirror.
+    Entry = middle of the gap, stop = just beyond the sweep wick. CLOSED candles only.
+    Returns the newest setup per direction (newest first). status: WAITING (entry not touched yet),
+    ACTIVE, TARGET, STOPPED or MISSED (price reached TP1 without touching the entry)."""
+    d = prep(d)
+    n = len(d)
+    if n < 45:
+        return []
+    atr = last_atr(d)
+    hi, lo, cl = d["high"].values, d["low"].values, d["close"].values
+    swings = find_swings(d, left, right)
+    events = structure_state(d, left, right)["events"]
+    gaps = fair_value_gaps(d)
+    found = {}
+    for j in range(max(1, n - lookback), n):                       # later sweeps overwrite earlier ones
+        for side, kind, gap_side, way in (("LONG", "L", "bullish", "up"), ("SHORT", "H", "bearish", "down")):
+            s = 1 if side == "LONG" else -1
+            # "adverse" / "favour" prices, so one set of comparisons serves both directions
+            against, toward = (lo, hi) if s == 1 else (hi, lo)
+            swept = [w["price"] for w in swings
+                     if w["kind"] == kind and w["conf"] < j
+                     and all(s * (x - w["price"]) >= 0 for x in against[w["i"] + 1:j])
+                     and s * (against[j] - w["price"]) < 0 and s * (cl[j] - w["price"]) > 0]
+            if not swept:
+                continue
+            level = min(swept) if s == 1 else max(swept)
+            wick = float(against[j])
+            brk = next((e for e in events if e["dir"] == way and j < e["i"] <= j + bos_within), None)
+            if not brk or any(s * (x - wick) < 0 for x in against[j + 1:brk["i"] + 1]):
+                continue
+            own = [g for g in gaps if g["side"] == gap_side and j < g["i"] <= brk["i"] + 1]
+            if not own:
+                continue
+            gap = max(own, key=lambda g: g["size_atr"])
+            made = max(brk["i"], gap["i"] + 1)                      # first candle where all three exist
+            entry = gap["mid"]
+            stop = wick - s * 0.1 * atr
+            risk = s * (entry - stop)
+            if risk <= 0:
+                continue
+            # targets: real untouched swing liquidity on the other side if far enough, else fixed R multiples
+            opp = sorted((w["price"] for w in swings
+                          if w["kind"] != kind and w["conf"] <= made
+                          and all(s * (w["price"] - x) >= 0 for x in toward[w["i"] + 1:made + 1])
+                          and s * (w["price"] - entry) >= 1.5 * risk), key=lambda p: s * p)
+            tp1 = opp[0] if opp else entry + s * 2 * risk
+            tp2 = next((p for p in opp[1:] if s * (p - tp1) >= 0.5 * risk), tp1 + s * risk)
+            if scalp:                                              # quick fixed targets instead of far levels
+                tp1, tp2 = entry + s * risk, entry + s * 2 * risk
+            status = "WAITING"
+            for k in range(made + 1, n):
+                if status == "WAITING":
+                    if s * (against[k] - entry) <= 0:
+                        status = "ACTIVE"
+                    elif s * (toward[k] - tp1) >= 0:
+                        status = "MISSED"
+                        break
+                    else:
+                        continue
+                    if s * (against[k] - stop) <= 0:
+                        status = "STOPPED"
+                        break
+                    continue                                        # fill candle: target order unknown
+                if s * (against[k] - stop) <= 0:
+                    status = "STOPPED"
+                    break
+                if s * (toward[k] - tp1) >= 0:
+                    status = "TARGET"
+                    break
+            found[side] = {
+                "side": side, "status": status, "level": float(level), "wick": wick,
+                "break_type": brk["type"], "break_level": brk["level"],
+                "gap_top": gap["top"], "gap_bottom": gap["bottom"],
+                "entry": float(entry), "stop": float(stop), "tp1": float(tp1), "tp2": float(tp2),
+                "rr1": abs(tp1 - entry) / risk, "rr2": abs(tp2 - entry) / risk,
+                "sweep_time": float(d["time"].iloc[j]), "made_bars_ago": n - 1 - made,
+            }
+    return sorted(found.values(), key=lambda x: x["made_bars_ago"])
+
+
+def setup_lines(coin, tf, x):
+    long = x["side"] == "LONG"
+    state = {"WAITING": "⏳ Waiting for price to come back to the gap",
+             "ACTIVE": "▶️ Entry already touched - do not chase",
+             "TARGET": "✅ Finished: target 1 was reached",
+             "STOPPED": "❌ Finished: the stop was hit",
+             "MISSED": "⌛ Missed: target reached without touching the entry"}[x["status"]]
+    return [f"{'🟢' if long else '🔴'} {x['side']} SETUP - {coin}/USDT {tf}",
+            state,
+            f"1) Liquidity sweep: wick {'below' if long else 'above'} {fmt_p(x['level'])} to {fmt_p(x['wick'])}, closed back",
+            f"2) {x['break_type']}: candle close {'above' if long else 'below'} {fmt_p(x['break_level'])}",
+            f"3) Fair value gap: {fmt_p(x['gap_bottom'])} - {fmt_p(x['gap_top'])}",
+            f"Entry {fmt_p(x['entry'])} | Stop {fmt_p(x['stop'])}",
+            f"TP1 {fmt_p(x['tp1'])} ({x['rr1']:.1f}R) | TP2 {fmt_p(x['tp2'])} ({x['rr2']:.1f}R)",
+            f"Completed {_candles(x['made_bars_ago'])} ago"]
+
+
 def premium_discount(d, st):
     """Dealing range from the STRUCTURE, not from the latest small wiggle:
        uptrend   -> swing low that started the last leg  →  last swing high
