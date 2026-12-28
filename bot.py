@@ -465,6 +465,7 @@ def default_state():
         "morning": {"on": True, "time": "07:30", "last": "", "msg": None},
         "morning_log": [],
         "cards": {},
+        "setups": {"on": True, "tfs": ["15m", "1h"], "seen": []},
     }
 
 
@@ -2834,7 +2835,8 @@ MENU_ROWS = [["🟢 Now", "🔍 Why", "📚 Learn"]]
 SUBMENUS = {
     "now": ("🟢 NOW - what is happening and what to do", [
         ("📊 Report", "report"), ("🧠 Verdict (Sheet)", "pro data"), ("🎯 Scan", "scan"),
-        ("☀️ Brief", "brief"), ("🔥 Movers", "movers"), ("🧾 My trade", "my trade")]),
+        ("☀️ Brief", "brief"), ("🔥 Movers", "movers"), ("🧾 My trade", "my trade"),
+        ("🎣 Setup check", "setup check")]),
     "why": ("🔍 WHY - the reasons and the evidence", [
         ("🔎 Analyze coin", "analyze coin"), ("🧠 Pro data pages", "pro data"), ("📉 Dump risk", "dump risk"),
         ("🧪 Pro ideas record", "ideas"), ("🏁 Scoreboard", "scoreboard"), ("📖 Stats", "stats"), ("📅 Plan", "plan")]),
@@ -2847,7 +2849,8 @@ MENU_ACTIONS = {"report": "/report", "brief": "/brief", "scan": "/scan", "dump r
                 "plan": "/plan", "health": "/health", "stats": "/stats", "help": "/help",
                 "menu": "/menu", "settings": "/settings", "analyze coin": "pick:analyze",
                 "pro data": "pick:pro", "risk tools": "pick:risk", "now": "menu:now", "why": "menu:why",
-                "learn": "menu:learn", "ideas": "/ideas", "glossary": "/glossary"}
+                "learn": "menu:learn", "ideas": "/ideas", "glossary": "/glossary",
+                "setup check": "/setup"}
 
 
 def submenu_markup(name):
@@ -2889,6 +2892,8 @@ def coin_picker(state):
 
 BOT_COMMANDS = [
     ("menu", "Show the button menu"),
+    ("scalp", "5m scalp signals /scalp SOL"),
+    ("setup", "Sweep + BOS + FVG setups /setup SOL 15m"),
     ("structure", "Market structure HH/HL/LH/LL, BOS vs CHoCH"),
     ("liquidity", "Buy/sell-side liquidity, sweeps, stop hunts"),
     ("smc", "Order blocks, FVG, premium/discount, OTE"),
@@ -8182,6 +8187,181 @@ def check_coin_cards(state):
 
 
 # ============================================================
+# SWEEP + BOS + FVG SETUPS  (automatic alert + /setup)
+# ============================================================
+
+SETUP_FOOT = ("Pattern rules only, on closed candles. It is separate from the BUY / SELL verdict, "
+              "is not backtested, and can fail. Check the chart. No orders are placed.")
+
+
+SCALP_TF = "5m"
+SCALP_WAIT_BARS = 6                                                 # an unfilled scalp entry expires after 30 min
+SCALP_FEE_PCT = float(os.getenv("SCALP_FEE_PCT", "0.1"))            # round-trip fee + slippage, % of position
+SCALP_MIN_STOP_PCT = float(os.getenv("SCALP_MIN_STOP_PCT", "0.25"))  # tighter than this and fees eat the trade
+
+
+def scalp_text(coin, x):
+    risk_pct = abs(x["entry"] - x["stop"]) / x["entry"] * 100
+    long = x["side"] == "LONG"
+    lines = [f"{'🟢' if long else '🔴'} ⚡ SCALP {'BUY (LONG)' if long else 'SELL (SHORT)'} - {coin}/USDT {SCALP_TF}",
+             f"Limit entry {smc.fmt_p(x['entry'])}",
+             f"Stop {smc.fmt_p(x['stop'])} ({risk_pct:.2f}%)",
+             f"TP1 {smc.fmt_p(x['tp1'])} (1R) | TP2 {smc.fmt_p(x['tp2'])} (2R)",
+             f"Fees are about {SCALP_FEE_PCT / risk_pct * 100:.0f}% of the amount you risk",
+             f"Sweep {smc.fmt_p(x['level'])} | {x['break_type']} {smc.fmt_p(x['break_level'])} | "
+             f"FVG {smc.fmt_p(x['gap_bottom'])} - {smc.fmt_p(x['gap_top'])}"]
+    if x["status"] != "WAITING":
+        lines.append({"ACTIVE": "▶️ Entry already touched - do not chase",
+                      "TARGET": "✅ Finished: target 1 was reached", "STOPPED": "❌ Finished: the stop was hit",
+                      "MISSED": "⌛ Missed: do not enter"}[x["status"]])
+    elif x["made_bars_ago"] > SCALP_WAIT_BARS:
+        lines.append("⌛ Expired: do not enter")
+    else:
+        lines.append(f"Cancel if not filled within {(SCALP_WAIT_BARS - x['made_bars_ago']) * 5 or 5} minutes")
+    if risk_pct < SCALP_MIN_STOP_PCT:
+        lines.append("⚠️ Stop is too tight for the fees - better to skip")
+    return "\n".join(lines)
+
+
+def check_scalps(state):
+    """Runs once after every 5m candle close and sends new, still-unfilled scalp setups."""
+    c = setup_cfg(state)
+    if smc is None or not c["scalp"] or state.get("paused"):
+        return
+    bucket = int((time.time() - 5) // 300)
+    if c.get("scalp_bucket") == bucket:
+        return
+    c["scalp_bucket"] = bucket
+    for coin in setup_coins(state):
+        try:
+            df, _ = pro_candles(coin, SCALP_TF, ttl=5)
+            if df is None:
+                continue
+            for x in smc.find_setups(df, scalp=True):
+                key = f"scalp:{coin}:{x['side']}:{int(x['sweep_time'])}"
+                risk_pct = abs(x["entry"] - x["stop"]) / x["entry"] * 100
+                if (key in c["seen"] or x["status"] != "WAITING" or x["made_bars_ago"] > 1
+                        or risk_pct < SCALP_MIN_STOP_PCT):
+                    continue
+                if tg_send(scalp_text(coin, x) + "\n\n" + SETUP_FOOT, None, False, "normal") is not None:
+                    c["seen"] = (c["seen"] + [key])[-200:]
+        except Exception:
+            traceback.print_exc()
+
+
+def cmd_scalp(state, args):
+    if smc is None:
+        send("⚠️ smc.py is missing. Upload it next to bot.py.")
+        return
+    c = setup_cfg(state)
+    words = [a.lower() for a in args]
+    if words[:1] in (["on"], ["off"]):
+        c["scalp"] = words[0] == "on"
+        send(f"✅ Automatic scalp signals {words[0].upper()}.")
+        return
+    coins = [pro_args(args)[0]] if args and words[:1] != ["all"] else setup_coins(state)
+    blocks = []
+    for coin in coins:
+        try:
+            df, _ = pro_candles(coin, SCALP_TF, ttl=5)
+            if df is None:
+                blocks.append(f"😕 {coin}: could not load data.")
+                continue
+            found = smc.find_setups(df, scalp=True)
+        except Exception:
+            traceback.print_exc()
+            blocks.append(f"😕 {coin}: could not load data.")
+            continue
+        blocks += [scalp_text(coin, x) for x in found] or [f"⚪ {coin} {SCALP_TF}: no scalp setup now."]
+    blocks.append(f"Auto scalp signals: {'ON' if c['scalp'] else 'OFF'}{' (bot is paused)' if state.get('paused') else ''}")
+    tg_send("\n\n".join(blocks + [SETUP_FOOT]), None, False, "normal")
+
+
+def setup_cfg(state):
+    c = state.setdefault("setups", {})
+    for k, v in (("on", True), ("tfs", ["15m", "1h"]), ("seen", []), ("scalp", True)):
+        c.setdefault(k, v)
+    return c
+
+
+def setup_coins(state):
+    coins = [focus_base()] + list(state.get("watchlist") or []) + list(card_cfg(state)["coins"])
+    return list(dict.fromkeys(coins))[:12]
+
+
+def check_setups(state):
+    """Alerts once for each new setup that is still open and completed in the last 3 candles."""
+    c = setup_cfg(state)
+    if smc is None or not c["on"] or state.get("paused"):
+        return
+    for coin in setup_coins(state):
+        for tf in c["tfs"]:
+            if tf == SCALP_TF and c["scalp"]:                         # the scalp signal already covers it
+                continue
+            try:
+                df, _ = pro_candles(coin, tf)
+                if df is None:
+                    continue
+                for x in smc.find_setups(df):
+                    key = f"{coin}:{tf}:{x['side']}:{int(x['sweep_time'])}"
+                    if key in c["seen"] or x["status"] not in ("WAITING", "ACTIVE") or x["made_bars_ago"] > 3:
+                        continue
+                    text = "🔔 NEW TRADE SETUP\n" + "\n".join(smc.setup_lines(coin, tf, x)) + "\n\n" + SETUP_FOOT
+                    if tg_send(text, None, False, "normal") is not None:
+                        c["seen"] = (c["seen"] + [key])[-200:]
+            except Exception:
+                traceback.print_exc()
+
+
+def cmd_setup(state, args):
+    if smc is None:
+        send("⚠️ smc.py is missing. Upload it next to bot.py.")
+        return
+    c = setup_cfg(state)
+    words = [a.lower() for a in args]
+    if words[:1] in (["on"], ["off"]):
+        c["on"] = words[0] == "on"
+        send(f"✅ Automatic setup alerts {words[0].upper()}.")
+        return
+    if words[:1] == ["tf"]:
+        tfs = [t for t in words[1:] if t in TA_TFS]
+        if tfs:
+            c["tfs"] = list(dict.fromkeys(tfs))[:3]
+        send(f"Setup alert timeframes: {', '.join(c['tfs'])}. Change: /setup tf 15m 1h 4h (max 3)")
+        return
+    if words[:1] == ["all"]:
+        coins, tfs = setup_coins(state), c["tfs"]
+    else:
+        coin, _ = pro_args(args)
+        coins = [coin]
+        tfs = [t for t in words if t in TA_TFS] or c["tfs"]
+    blocks, failed = [], []
+    for coin in coins:
+        for tf in tfs:
+            try:
+                df, _ = pro_candles(coin, tf)
+                found = smc.find_setups(df) if df is not None else None
+            except Exception:
+                traceback.print_exc()
+                found = None
+            if found is None:
+                failed.append(f"{coin} {tf}")
+                continue
+            if words[:1] == ["all"]:
+                found = [x for x in found if x["status"] in ("WAITING", "ACTIVE")]
+            elif not found:
+                blocks.append(f"⚪ {coin} {tf}: no complete sweep + BOS + FVG setup in the last 60 candles.")
+            blocks += ["\n".join(smc.setup_lines(coin, tf, x)) for x in found]
+    if failed:
+        blocks.append("😕 Could not load: " + ", ".join(failed))
+    if not blocks:
+        blocks = [f"⚪ No open setups on {', '.join(coins)} ({', '.join(tfs)})."]
+    footer = (f"Auto alerts: {'ON' if c['on'] else 'OFF'}{' (bot is paused)' if state.get('paused') else ''}"
+              f" | {', '.join(c['tfs'])} | {', '.join(setup_coins(state))}")
+    tg_send("\n\n".join(blocks + [footer, SETUP_FOOT]), None, False, "normal")
+
+
+# ============================================================
 # TELEGRAM COMMANDS
 # ============================================================
 
@@ -8196,6 +8376,9 @@ HELP_TEXT = (
     "/perp - funding, open interest, long/short ratio, liquidation cascades, combined read\n"
     "/mtf - multi-timeframe, regime, Fibonacci, anchored VWAP, ATR\n/pro - the Sheet: the ONE final verdict (BUY / SELL / WAIT) with timeframe and valid-until time\n"
     "These pages only explain the chart (English + Urdu). /ideas shows whether past Sheet ideas worked.\n"
+    "🎣 SETUPS (liquidity sweep + break of structure + fair value gap) - alerts are automatic\n"
+    "/setup SOL 15m - check by hand | /setup all - all your coins | /setup on|off | /setup tf 15m 1h\n"
+    "⚡ SCALP (same 3 rules on 5m) - /scalp | /scalp SOL | /scalp on|off\n"
     "🧮 RISK TOOLS: /size /rr /expectancy /drawdown /ruin /leverage (type a command for an example)\n\n"
     "/top20 - 20 coins ranked for the next 2 months (spot), with price ranges and risks\n\n"
     "ASK ME (just type):\n"
@@ -8426,6 +8609,10 @@ def handle_command(state, cmd, args):
         send_settings(state)
     elif cmd in ("/structure", "/liquidity", "/smc", "/flow", "/perp", "/mtf", "/pro"):
         cmd_pro(state, cmd[1:], args)
+    elif cmd in ("/setup", "/setups"):
+        cmd_setup(state, args)
+    elif cmd == "/scalp":
+        cmd_scalp(state, args)
     elif cmd in ("/size", "/rr", "/expectancy", "/drawdown", "/ruin", "/leverage"):
         cmd_risk_tool(state, cmd[1:], args)
     elif cmd == "/menu":
@@ -8911,6 +9098,7 @@ def run_bot(state, deadline, restart=False):
                 try:
                     track_card_signals(state)
                     check_coin_cards(state)
+                    check_setups(state)
                 except Exception:
                     traceback.print_exc()
                 t_tick = now
@@ -8926,6 +9114,10 @@ def run_bot(state, deadline, restart=False):
                 except Exception:
                     traceback.print_exc()
                 t_list = now
+            try:
+                check_scalps(state)
+            except Exception:
+                traceback.print_exc()
             update_event_reactions(state, events)
             check_event_alerts(state, events)
             check_actual_event_changes(state, events)
