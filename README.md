@@ -122,7 +122,12 @@ Every morning at your local time (default 07:30, set your timezone with `/tz`) t
 `/coins /card /cards /cardstats /follow` (coin cards: BUY / SELL / WAIT with entry, stop, targets)
 `/trade /stats /chart /details /glossary /account /risk /pause /resume /tz /quiet /mode /lang /status /health /export /weekly /start /help`
 
-## Backtest & tests
+## Scalp record
+- `/scalpstats` - live scalp alerts: successful (TP1 hit first), failed (stop hit), not filled, timed out, net R after fees.
+- `/scalpstats test SOL 3` or `python bot.py --scalptest 7 SOL` - replay the same rules on past candles.
+- Only alerts sent after this update are tracked.
+
+
 `python bot.py --backtest 180` (or `--backtest 180 SOL`) or Actions → Backtest (choose days and coin).
 `pip install -r requirements-dev.txt && pytest -q` - the tests never use the real internet.
 The backtest covers the technical rules only; live signals also use news/futures data and wait for several confirmations.
