@@ -466,6 +466,7 @@ def default_state():
         "morning_log": [],
         "cards": {},
         "setups": {"on": True, "tfs": ["15m", "1h"], "seen": []},
+        "scalp_log": [],
     }
 
 
@@ -2893,6 +2894,7 @@ def coin_picker(state):
 BOT_COMMANDS = [
     ("menu", "Show the button menu"),
     ("scalp", "5m scalp signals /scalp SOL"),
+    ("scalpstats", "Scalp wins and losses"),
     ("setup", "Sweep + BOS + FVG setups /setup SOL 15m"),
     ("structure", "Market structure HH/HL/LH/LL, BOS vs CHoCH"),
     ("liquidity", "Buy/sell-side liquidity, sweeps, stop hunts"),
@@ -3056,6 +3058,7 @@ def _trim_state(state):
     state["pump_cooldown"] = {k: v for k, v in (state.get("pump_cooldown") or {}).items()
                               if time.time() - v < 6 * 3600}
     state["scan_log"] = (state.get("scan_log") or [])[-400:]
+    state["scalp_log"] = (state.get("scalp_log") or [])[-1000:]
     state["listing_seen"] = (state.get("listing_seen") or [])[-300:]
     state["morning_log"] = (state.get("morning_log") or [])[-60:]
     cc = state.get("cards")
@@ -8198,6 +8201,160 @@ SCALP_TF = "5m"
 SCALP_WAIT_BARS = 6                                                 # an unfilled scalp entry expires after 30 min
 SCALP_FEE_PCT = float(os.getenv("SCALP_FEE_PCT", "0.1"))            # round-trip fee + slippage, % of position
 SCALP_MIN_STOP_PCT = float(os.getenv("SCALP_MIN_STOP_PCT", "0.25"))  # tighter than this and fees eat the trade
+SCALP_MAX_HOLD_BARS = 48                                            # a filled scalp is closed after 4 hours
+SCALP_BAR_MS = 300000
+
+
+# ---------- scalp record: every alert is followed until it wins, fails or expires ----------
+
+def scalp_record(coin, x, df):
+    return {"key": f"scalp:{coin}:{x['side']}:{int(x['sweep_time'])}", "coin": coin, "side": x["side"],
+            "entry": x["entry"], "stop": x["stop"], "tp1": x["tp1"],
+            "time": int(df["time"].iloc[len(df) - 1 - x["made_bars_ago"]]), "status": "OPEN", "r": None}
+
+
+def scalp_outcome(df, rec):
+    """(status, net R after fees) once the scalp is finished, or None while it is still open.
+    WIN = TP1 (1R) before the stop. A candle that touches both counts as LOSS, and TP1 on the
+    fill candle is not counted, because the order inside one candle is unknown."""
+    later = df[df["time"] > rec["time"]]
+    if len(df) and float(df["time"].iloc[0]) > rec["time"] + SCALP_BAR_MS:
+        return "UNKNOWN", None                                      # candles were missed (bot off too long)
+    s = 1 if rec["side"] == "LONG" else -1
+    entry, stop, tp1 = rec["entry"], rec["stop"], rec["tp1"]
+    risk = abs(entry - stop)
+    fee_r = SCALP_FEE_PCT / (risk / entry * 100)
+    filled_at = None
+    for k, c in enumerate(later.itertuples()):
+        against, toward = (c.low, c.high) if s == 1 else (c.high, c.low)
+        if filled_at is None:
+            if k >= SCALP_WAIT_BARS:
+                return "NOT_FILLED", None
+            if s * (against - entry) > 0:
+                if s * (toward - tp1) >= 0:
+                    return "NOT_FILLED", None                       # ran to target without us
+                continue
+            filled_at = k
+        if s * (against - stop) <= 0:
+            return "LOSS", -1 - fee_r
+        if k > filled_at and s * (toward - tp1) >= 0:
+            return "WIN", 1 - fee_r
+        if k - filled_at >= SCALP_MAX_HOLD_BARS:
+            return "TIMEOUT", s * (c.close - entry) / risk - fee_r
+    return None
+
+
+def update_scalp_log(state):
+    open_recs = [r for r in state.get("scalp_log") or [] if r["status"] == "OPEN"]
+    for coin in dict.fromkeys(r["coin"] for r in open_recs):
+        try:
+            df, _ = pro_candles(coin, SCALP_TF, ttl=5)
+            if df is None:
+                continue
+            for r in open_recs:
+                if r["coin"] == coin:
+                    out = scalp_outcome(df, r)
+                    if out:
+                        r["status"], r["r"] = out
+        except Exception:
+            traceback.print_exc()
+
+
+def scalp_summary(records, title):
+    n = {k: sum(r["status"] == k for r in records)
+         for k in ("WIN", "LOSS", "TIMEOUT", "NOT_FILLED", "OPEN", "UNKNOWN")}
+    done = n["WIN"] + n["LOSS"]
+    net = sum(r["r"] for r in records if r["r"] is not None)
+    lines = [f"📒 {title}", f"Signals: {len(records)}", f"✅ Successful (TP1 hit): {n['WIN']}",
+             f"❌ Failed (stop hit): {n['LOSS']}",
+             f"Success rate: {n['WIN'] / done * 100:.0f}% of {done}" if done else "Success rate: no finished trades yet",
+             f"Net result after fees: {net:+.2f}R",
+             f"Not filled: {n['NOT_FILLED']} | Timed out: {n['TIMEOUT']} | Open: {n['OPEN']}"]
+    if n["UNKNOWN"]:
+        lines.append(f"Result unknown (bot was off): {n['UNKNOWN']}")
+    for field in ("side", "coin"):
+        parts = []
+        for v in sorted({r[field] for r in records}):
+            w = sum(r[field] == v and r["status"] == "WIN" for r in records)
+            f = sum(r[field] == v and r["status"] == "LOSS" for r in records)
+            if w or f:
+                parts.append(f"{v} {w}✅/{f}❌")
+        if parts:
+            lines.append(" | ".join(parts))
+    if 0 < done < 30:
+        lines.append("Under 30 finished trades: too few to judge.")
+    return "\n".join(lines)
+
+
+def fetch_history_5m(coin, days):
+    need, rows, end = days * 288 + 300, [], int(time.time() * 1000)
+    while len(rows) < need:
+        data = None
+        for base in BINANCE_SPOT_HOSTS:
+            data = http_json(base + "/api/v3/klines",
+                             {"symbol": coin + "USDT", "interval": "5m", "limit": 1000, "endTime": end})
+            if isinstance(data, list) and data:
+                break
+        if not isinstance(data, list) or not data:
+            break
+        rows = [r[:6] for r in data] + rows
+        end = int(data[0][0]) - 1
+        if len(data) < 1000:
+            break
+        time.sleep(0.15)
+    if not rows:                                                    # Binance blocked: recent OKX candles only
+        return get_klines("5m", 300, coin + "USDT")
+    return pd.DataFrame(rows[-need:], columns=KLINE_COLS).astype(float)
+
+
+def replay_scalps(coin, df, window=299):
+    """Runs the live scalp rules over past candles, one closed candle at a time."""
+    df = df.iloc[:-1].reset_index(drop=True)                        # drop the still-forming candle
+    records, seen = [], set()
+    for end in range(min(window, len(df)), len(df) + 1):
+        part = df.iloc[max(0, end - window):end].reset_index(drop=True)
+        for x in smc.find_setups(part, scalp=True):
+            rec = scalp_record(coin, x, part)
+            risk_pct = abs(x["entry"] - x["stop"]) / x["entry"] * 100
+            if (rec["key"] in seen or x["status"] != "WAITING" or x["made_bars_ago"] > 1
+                    or risk_pct < SCALP_MIN_STOP_PCT):
+                continue
+            seen.add(rec["key"])
+            out = scalp_outcome(df.iloc[end - 1 - x["made_bars_ago"]:], rec)
+            if out:
+                rec["status"], rec["r"] = out
+            records.append(rec)
+    return records
+
+
+def scalp_history_text(coin, days):
+    df = fetch_history_5m(coin, days)
+    if df is None or len(df) < 60:
+        return f"😕 {coin}: could not load history."
+    span = (float(df["time"].iloc[-1]) - float(df["time"].iloc[0])) / 86400000
+    used = min(days, max(span - 1, 0.1))                            # the first ~1 day only warms up the rules
+    return scalp_summary(replay_scalps(coin, df), f"{coin} 5m SCALP REPLAY - about {used:.1f} day(s) of past candles")
+
+
+def cmd_scalpstats(state, args):
+    if smc is None:
+        send("⚠️ smc.py is missing. Upload it next to bot.py.")
+        return
+    if args and args[0].lower() == "test":
+        coin = pro_args(args[1:2])[0]
+        days = int(args[2]) if len(args) > 2 and args[2].isdigit() else 2
+        days = max(1, min(days, 3))                                 # longer runs would stall the bot
+        send(f"⏳ Replaying {coin} scalps over {days} day(s), this can take a minute...")
+        tg_send(scalp_history_text(coin, days), None, False, "normal")
+        return
+    update_scalp_log(state)
+    log = state.get("scalp_log") or []
+    text = scalp_summary(log, "SCALP RECORD (live alerts)")
+    tracked = {r["key"] for r in log}
+    old = sum(k.startswith("scalp:") and k not in tracked for k in setup_cfg(state)["seen"])
+    if old:
+        text += f"\n{old} older alert(s) were sent before tracking: results not recorded."
+    tg_send(text + "\n\nPast results by hand: /scalpstats test SOL 3", None, False, "normal")
 
 
 def scalp_text(coin, x):
@@ -8226,12 +8383,15 @@ def scalp_text(coin, x):
 def check_scalps(state):
     """Runs once after every 5m candle close and sends new, still-unfilled scalp setups."""
     c = setup_cfg(state)
-    if smc is None or not c["scalp"] or state.get("paused"):
+    if smc is None:
         return
     bucket = int((time.time() - 5) // 300)
     if c.get("scalp_bucket") == bucket:
         return
     c["scalp_bucket"] = bucket
+    update_scalp_log(state)                                 # keep scoring even when alerts are off / paused
+    if not c["scalp"] or state.get("paused"):
+        return
     for coin in setup_coins(state):
         try:
             df, _ = pro_candles(coin, SCALP_TF, ttl=5)
@@ -8245,6 +8405,7 @@ def check_scalps(state):
                     continue
                 if tg_send(scalp_text(coin, x) + "\n\n" + SETUP_FOOT, None, False, "normal") is not None:
                     c["seen"] = (c["seen"] + [key])[-200:]
+                    state.setdefault("scalp_log", []).append(scalp_record(coin, x, df))
         except Exception:
             traceback.print_exc()
 
@@ -8379,6 +8540,7 @@ HELP_TEXT = (
     "🎣 SETUPS (liquidity sweep + break of structure + fair value gap) - alerts are automatic\n"
     "/setup SOL 15m - check by hand | /setup all - all your coins | /setup on|off | /setup tf 15m 1h\n"
     "⚡ SCALP (same 3 rules on 5m) - /scalp | /scalp SOL | /scalp on|off\n"
+    "/scalpstats - how many scalps succeeded / failed | /scalpstats test SOL 3 - replay past days\n"
     "🧮 RISK TOOLS: /size /rr /expectancy /drawdown /ruin /leverage (type a command for an example)\n\n"
     "/top20 - 20 coins ranked for the next 2 months (spot), with price ranges and risks\n\n"
     "ASK ME (just type):\n"
@@ -8613,6 +8775,8 @@ def handle_command(state, cmd, args):
         cmd_setup(state, args)
     elif cmd == "/scalp":
         cmd_scalp(state, args)
+    elif cmd == "/scalpstats":
+        cmd_scalpstats(state, args)
     elif cmd in ("/size", "/rr", "/expectancy", "/drawdown", "/ruin", "/leverage"):
         cmd_risk_tool(state, cmd[1:], args)
     elif cmd == "/menu":
@@ -9195,6 +9359,13 @@ def main():
         days = int(args[0]) if args and args[0].isdigit() else 180
         coin = next((a for a in args if not a.isdigit() and not a.startswith("-")), "BTC")
         run_backtest(days, coin)          # python bot.py --backtest 180 SOL
+        return
+
+    if "--scalptest" in sys.argv:
+        args = sys.argv[sys.argv.index("--scalptest") + 1:]
+        days = int(args[0]) if args and args[0].isdigit() else 7
+        coin = next((a.upper().replace("USDT", "") for a in args if not a.isdigit()), "SOL")
+        print(scalp_history_text(coin, days))     # python bot.py --scalptest 7 SOL
         return
 
     install_log_redaction()
